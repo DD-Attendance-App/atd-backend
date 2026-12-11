@@ -5,6 +5,9 @@ import { WORKING_DAYS } from '../lib/salary-calculator.js'
 import { hashPin, isValidPinFormat } from '../lib/pin.js'
 import { assertEmployeeWarehouseAccess, assertWarehouseAccess, resolveWarehouseFilter } from '../lib/warehouse-scope.js'
 
+const ARCHIVE_REASONS = ['long_leave', 'exited', 'archived'] as const
+type ArchiveReason = (typeof ARCHIVE_REASONS)[number]
+
 const upsertSchema = z.object({
   name: z.string().min(1),
   emp_code: z.string().min(1).max(32),
@@ -16,7 +19,12 @@ const upsertSchema = z.object({
   warehouse_id: z.string().uuid().optional().nullable(),
 })
 
-const EMP_SELECT = 'id, emp_code, name, phone, monthly_salary, per_day_rate, joining_date, is_active, login_pin, warehouse_id, warehouses(id, code, name)'
+const archiveSchema = z.object({
+  reason: z.enum(ARCHIVE_REASONS).default('archived'),
+})
+
+const EMP_SELECT = 'id, emp_code, name, phone, monthly_salary, per_day_rate, joining_date, is_active, archive_reason, archived_at, login_pin, warehouse_id, warehouses(id, code, name)'
+const ARCHIVE_SELECT = 'id, emp_code, name, joining_date, archive_reason, archived_at, warehouse_id, warehouses(id, code, name)'
 
 function publicEmployee(row: Record<string, unknown>) {
   const { login_pin: _, ...rest } = row
@@ -30,26 +38,78 @@ function publicEmployee(row: Record<string, unknown>) {
   }
 }
 
+function leanArchived(row: Record<string, unknown>) {
+  const wh = row.warehouses
+  const warehouse = Array.isArray(wh) ? wh[0] : wh
+  return {
+    id: row.id,
+    emp_code: row.emp_code,
+    name: row.name,
+    joining_date: row.joining_date,
+    archive_reason: (row.archive_reason as ArchiveReason | null) ?? 'archived',
+    archived_at: row.archived_at ?? null,
+    warehouse: warehouse
+      ? { id: (warehouse as { id: string }).id, code: (warehouse as { code: string }).code, name: (warehouse as { name: string }).name }
+      : null,
+  }
+}
+
+function missingArchiveColumn(message: string) {
+  return /archive_reason|archived_at|column .* does not exist/i.test(message)
+}
+
 export const employeeRoutes: FastifyPluginAsync = async (app) => {
   app.addHook('preHandler', app.authenticateAdmin)
 
   app.get('/api/admin/employees', {
     preHandler: [app.requirePermission('employees:view')],
   }, async (req, reply) => {
-    const q = req.query as { warehouse_id?: string }
+    const q = req.query as { warehouse_id?: string; status?: string }
     const scope = resolveWarehouseFilter(req.admin!, q.warehouse_id, reply)
     if (!scope.ok) return
 
-    let query = getDb()
-      .from('employees')
-      .select(EMP_SELECT)
-      .order('emp_code')
-    if (scope.filterIds?.length === 1) query = query.eq('warehouse_id', scope.filterIds[0])
-    else if (scope.filterIds && scope.filterIds.length > 1) query = query.in('warehouse_id', scope.filterIds)
+    const inactive = q.status === 'inactive' || q.status === 'archived'
+    const select = inactive ? ARCHIVE_SELECT : EMP_SELECT
+    const legacySelect = 'id, emp_code, name, phone, monthly_salary, per_day_rate, joining_date, is_active, login_pin, warehouse_id, warehouses(id, code, name)'
 
-    const { data, error } = await query
+    const applyScope = <T extends { eq: Function; in: Function }>(query: T) => {
+      if (scope.filterIds?.length === 1) return query.eq('warehouse_id', scope.filterIds[0])
+      if (scope.filterIds && scope.filterIds.length > 1) return query.in('warehouse_id', scope.filterIds)
+      return query
+    }
+
+    let query = applyScope(
+      getDb()
+        .from('employees')
+        .select(select)
+        .eq('is_active', !inactive)
+        .order(inactive ? 'archived_at' : 'emp_code', { ascending: !inactive }),
+    )
+
+    let { data, error } = await query
+    if (error && missingArchiveColumn(error.message)) {
+      if (inactive) {
+        return reply.code(400).send({
+          error: 'Run migrations/v6-employee-archive.sql in Supabase (adds archive_reason / archived_at).',
+        })
+      }
+      const fallback = await applyScope(
+        getDb()
+          .from('employees')
+          .select(legacySelect)
+          .eq('is_active', true)
+          .order('emp_code'),
+      )
+      data = fallback.data
+      error = fallback.error
+    }
     if (error) throw error
-    return { employees: (data ?? []).map(r => publicEmployee(r as Record<string, unknown>)) }
+
+    const rows = (data ?? []) as Record<string, unknown>[]
+    if (inactive) {
+      return { employees: rows.map(leanArchived) }
+    }
+    return { employees: rows.map(publicEmployee) }
   })
 
   app.post('/api/admin/employees', {
@@ -73,6 +133,8 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
       per_day_rate,
       joining_date: body.joining_date,
       is_active: body.is_active ?? true,
+      archive_reason: null,
+      archived_at: null,
       warehouse_id: body.warehouse_id ?? null,
     }
     if (body.pin) row.login_pin = await hashPin(body.pin)
@@ -90,6 +152,16 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
           error: 'PIN column is too small for hashed PIN. Run docs/schema/compat-legacy-db.sql in Supabase (ALTER login_pin TYPE TEXT), then retry.',
         })
       }
+      if (missingArchiveColumn(msg)) {
+        // Fallback insert without archive columns (pre-migration DBs)
+        delete row.archive_reason
+        delete row.archived_at
+        const retry = await getDb().from('employees').insert(row).select(
+          'id, emp_code, name, phone, monthly_salary, per_day_rate, joining_date, is_active, login_pin, warehouse_id, warehouses(id, code, name)',
+        ).single()
+        if (retry.error) return reply.code(400).send({ error: retry.error.message })
+        return { employee: publicEmployee(retry.data as Record<string, unknown>) }
+      }
       return reply.code(400).send({ error: msg })
     }
     return { employee: publicEmployee(data) }
@@ -106,7 +178,19 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
       .select(EMP_SELECT)
       .eq('id', id)
       .maybeSingle()
-    if (error) return reply.code(500).send({ error: error.message })
+    if (error) {
+      if (missingArchiveColumn(error.message)) {
+        const fallback = await getDb()
+          .from('employees')
+          .select('id, emp_code, name, phone, monthly_salary, per_day_rate, joining_date, is_active, login_pin, warehouse_id, warehouses(id, code, name)')
+          .eq('id', id)
+          .maybeSingle()
+        if (fallback.error) return reply.code(500).send({ error: fallback.error.message })
+        if (!fallback.data) return reply.code(404).send({ error: 'Not found' })
+        return { employee: publicEmployee(fallback.data as Record<string, unknown>) }
+      }
+      return reply.code(500).send({ error: error.message })
+    }
     if (!data) return reply.code(404).send({ error: 'Not found' })
     return { employee: publicEmployee(data as Record<string, unknown>) }
   })
@@ -133,7 +217,13 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
     if (body.emp_code != null) patch.emp_code = body.emp_code.trim()
     if (body.phone !== undefined) patch.phone = body.phone
     if (body.joining_date != null) patch.joining_date = body.joining_date
-    if (body.is_active != null) patch.is_active = body.is_active
+    if (body.is_active != null) {
+      patch.is_active = body.is_active
+      if (body.is_active) {
+        patch.archive_reason = null
+        patch.archived_at = null
+      }
+    }
     if (body.warehouse_id !== undefined) patch.warehouse_id = body.warehouse_id
     if (body.monthly_salary != null) {
       patch.monthly_salary = body.monthly_salary
@@ -156,6 +246,75 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
         })
       }
       return reply.code(400).send({ error: msg })
+    }
+    if (!data) return reply.code(404).send({ error: 'Not found' })
+    return { employee: publicEmployee(data as Record<string, unknown>) }
+  })
+
+  /** Soft-archive: keeps joining / attendance / salary / payments. Clears PIN login. */
+  app.post('/api/admin/employees/:id/archive', {
+    preHandler: [app.requirePermission('employees:edit')],
+  }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const access = await assertEmployeeWarehouseAccess(req, reply, id)
+    if (!access.ok) return
+    const parsed = archiveSchema.safeParse(req.body ?? {})
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+
+    const now = new Date().toISOString()
+    // Keep login_pin as-is: legacy DBs often have NOT NULL on login_pin.
+    // Employee auth already rejects is_active=false, so PIN cannot be used.
+    const { data, error } = await getDb()
+      .from('employees')
+      .update({
+        is_active: false,
+        archive_reason: parsed.data.reason,
+        archived_at: now,
+        updated_at: now,
+      })
+      .eq('id', id)
+      .select(EMP_SELECT)
+      .maybeSingle()
+
+    if (error) {
+      if (missingArchiveColumn(error.message)) {
+        return reply.code(400).send({
+          error: 'Run migrations/v6-employee-archive.sql in Supabase first (archive_reason / archived_at).',
+        })
+      }
+      return reply.code(400).send({ error: error.message })
+    }
+    if (!data) return reply.code(404).send({ error: 'Not found' })
+    return { employee: publicEmployee(data as Record<string, unknown>) }
+  })
+
+  /** Restore archived employee to active roster. */
+  app.post('/api/admin/employees/:id/restore', {
+    preHandler: [app.requirePermission('employees:edit')],
+  }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const access = await assertEmployeeWarehouseAccess(req, reply, id)
+    if (!access.ok) return
+
+    const { data, error } = await getDb()
+      .from('employees')
+      .update({
+        is_active: true,
+        archive_reason: null,
+        archived_at: null,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id)
+      .select(EMP_SELECT)
+      .maybeSingle()
+
+    if (error) {
+      if (missingArchiveColumn(error.message)) {
+        return reply.code(400).send({
+          error: 'Run migrations/v6-employee-archive.sql in Supabase first (archive_reason / archived_at).',
+        })
+      }
+      return reply.code(400).send({ error: error.message })
     }
     if (!data) return reply.code(404).send({ error: 'Not found' })
     return { employee: publicEmployee(data as Record<string, unknown>) }

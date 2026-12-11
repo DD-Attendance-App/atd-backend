@@ -56,6 +56,8 @@ CREATE TABLE IF NOT EXISTS employees (
   login_pin       TEXT,  -- bcrypt hash (legacy column name)
   joining_date    DATE NOT NULL,
   is_active       BOOLEAN NOT NULL DEFAULT TRUE,
+  archive_reason  TEXT CHECK (archive_reason IS NULL OR archive_reason IN ('long_leave', 'exited', 'archived')),
+  archived_at     TIMESTAMPTZ,
   warehouse_id    UUID REFERENCES warehouses(id),
   created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -63,6 +65,8 @@ CREATE TABLE IF NOT EXISTS employees (
 
 CREATE INDEX IF NOT EXISTS idx_employees_warehouse ON employees(warehouse_id);
 CREATE INDEX IF NOT EXISTS idx_employees_active ON employees(is_active);
+CREATE INDEX IF NOT EXISTS idx_employees_archive_reason ON employees(archive_reason)
+  WHERE archive_reason IS NOT NULL;
 
 -- ── Attendance settings ────────────────────────────────────
 CREATE TABLE IF NOT EXISTS attendance_settings (

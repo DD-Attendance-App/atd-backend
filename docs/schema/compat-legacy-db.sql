@@ -38,6 +38,15 @@ CREATE TABLE IF NOT EXISTS warehouse_members (
 ALTER TABLE employees
   ADD COLUMN IF NOT EXISTS warehouse_id UUID REFERENCES warehouses(id);
 
+-- Soft-archive (long leave / exited / archived) — keeps attendance & salary history
+ALTER TABLE employees
+  ADD COLUMN IF NOT EXISTS archive_reason TEXT
+    CHECK (archive_reason IS NULL OR archive_reason IN ('long_leave', 'exited', 'archived')),
+  ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
+
+CREATE INDEX IF NOT EXISTS idx_employees_archive_reason ON employees(archive_reason)
+  WHERE archive_reason IS NOT NULL;
+
 -- ── login_pin: legacy was varchar(4) plaintext; app stores bcrypt hash ──
 ALTER TABLE employees
   ALTER COLUMN login_pin TYPE TEXT;
