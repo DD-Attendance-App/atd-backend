@@ -50,7 +50,7 @@ export const dashboardRoutes: FastifyPluginAsync = async (app) => {
     if (empIds) unpaidQ = unpaidQ.in('employee_id', empIds)
 
     let recentQ = db.from('attendance_requests')
-      .select('id, request_type, status, date_from, created_at, employees!inner(name, emp_code, warehouse_id)')
+      .select('id, request_type, status, date_from, date_to, created_at, employees!inner(name, emp_code, warehouse_id)')
       .eq('status', 'pending')
       .order('created_at', { ascending: false })
       .limit(5)
