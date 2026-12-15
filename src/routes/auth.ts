@@ -130,4 +130,60 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       return reply.code(401).send({ error: 'Invalid token' })
     }
   })
+
+  /** Create `user_profiles` for self-serve sign-up (email, Google, phone). Idempotent. */
+  app.post('/api/auth/bootstrap-profile', {
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const token = bearer(req)
+    if (!token) return reply.code(401).send({ error: 'Unauthorized' })
+
+    let payload: Awaited<ReturnType<typeof verifyAdminToken>>
+    try {
+      payload = await verifyAdminToken(token)
+    } catch {
+      return reply.code(401).send({ error: 'Invalid token' })
+    }
+
+    const db = getDb()
+    const { data: existing } = await db
+      .from('user_profiles')
+      .select('id')
+      .eq('id', payload.sub)
+      .maybeSingle()
+
+    if (existing) return { ok: true, created: false }
+
+    const { data: authData, error: authErr } = await db.auth.getUser(token)
+    if (authErr || !authData.user) {
+      return reply.code(401).send({ error: 'Could not load auth user' })
+    }
+
+    const u = authData.user
+    const meta = u.user_metadata ?? {}
+    const displayName = (meta.display_name ?? meta.full_name ?? meta.name ?? null) as string | null
+    const email = u.email ?? payload.email ?? null
+    const phone = u.phone ?? null
+
+    const profileRow: Record<string, unknown> = {
+      id: payload.sub,
+      role: 'admin',
+      email,
+      display_name: displayName ?? (phone ? `+${phone.replace(/^\+/, '')}` : null),
+      is_active: true,
+      is_super_admin: false,
+    }
+
+    let { error: profileErr } = await db.from('user_profiles').insert(profileRow)
+    if (profileErr && /column .* does not exist/i.test(profileErr.message)) {
+      const retry = await db.from('user_profiles').insert({ id: payload.sub, role: 'admin' })
+      profileErr = retry.error
+    }
+
+    if (profileErr) {
+      return reply.code(500).send({ error: profileErr.message })
+    }
+
+    return { ok: true, created: true }
+  })
 }

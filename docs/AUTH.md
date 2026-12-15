@@ -8,16 +8,14 @@
 4. Loads `user_profiles` by `auth.users.id` → role + permissions.
 5. Service role used only on backend for DB access.
 
-**Rules:** No self-signup in production (invite/create admin only). MFA optional later for `super_admin`.
+**Rules:** Public self-sign-up is supported in the app (email, Google, phone OTP). First login calls `POST /api/auth/bootstrap-profile` to create a `user_profiles` row with role `admin`. Team invites via **Organization → New team user** still use `auth.admin.createUser`. MFA optional later for `super_admin`.
 
-### Disable public sign-up (Supabase — required)
+### Enable sign-up providers (Supabase)
 
-In [Supabase Dashboard](https://supabase.com/dashboard) → **Authentication** → **Providers** → **Email**:
-
-1. Turn **off** “Enable sign-ups” (or “Allow new users to sign up”).
-2. Keep **sign-in** enabled for existing users.
-
-Only super admins should create team accounts via **Organization → New team user** (`POST /api/admin/team/users`), which uses the service role `auth.admin.createUser`. The app UI has no sign-up form; blocking sign-ups in Supabase stops public self-registration even if someone calls the Auth API directly.
+1. **Authentication → Providers → Email** — enable sign-ups (and confirm email if you want).
+2. **Google** — enable, add OAuth client ID/secret from Google Cloud Console; set redirect URLs to your site and `https://<project>.supabase.co/auth/v1/callback`.
+3. **Phone** — enable SMS; configure Twilio/MessageBird (or Supabase test OTP in dev). India numbers use `+91` in the app.
+4. **Authentication → URL configuration** — add site URL (e.g. `https://ddatd-app.vercel.app`) and redirect allow-list (same URL + `http://localhost:5173` for dev).
 
 ## Employee (PIN → backend JWT)
 
