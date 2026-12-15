@@ -10,6 +10,15 @@
 
 **Rules:** No self-signup in production (invite/create admin only). MFA optional later for `super_admin`.
 
+### Disable public sign-up (Supabase — required)
+
+In [Supabase Dashboard](https://supabase.com/dashboard) → **Authentication** → **Providers** → **Email**:
+
+1. Turn **off** “Enable sign-ups” (or “Allow new users to sign up”).
+2. Keep **sign-in** enabled for existing users.
+
+Only super admins should create team accounts via **Organization → New team user** (`POST /api/admin/team/users`), which uses the service role `auth.admin.createUser`. The app UI has no sign-up form; blocking sign-ups in Supabase stops public self-registration even if someone calls the Auth API directly.
+
 ## Employee (PIN → backend JWT)
 
 1. `POST /api/auth/employee/login` with `{ emp_code, pin }`.
