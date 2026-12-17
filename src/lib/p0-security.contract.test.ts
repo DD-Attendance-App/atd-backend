@@ -36,8 +36,9 @@ describe('P0 security source contracts', () => {
     const src = read('routes/auth.ts')
     expect(src).toContain('BLOCK_SELF_SERVE_BOOTSTRAP')
     expect(src).toContain('PUBLIC_REGISTRATION_DISABLED')
-    expect(src).toMatch(/is_super_admin:\s*false/)
-    expect(src).not.toMatch(/is_super_admin:\s*true/)
+    const bootstrapSrc = read('lib/bootstrap-profile.ts')
+    expect(bootstrapSrc).toMatch(/is_super_admin:\s*false/)
+    expect(bootstrapSrc).not.toMatch(/is_super_admin:\s*true/)
   })
 
   it('config defaults keep registration and tenant mode off for safe P0 deploy', () => {

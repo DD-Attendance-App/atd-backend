@@ -6,6 +6,7 @@ import { getDb } from '../db/supabase.js'
 import { verifyAdminToken } from '../lib/admin-jwt.js'
 import { signEmpToken, verifyEmpToken } from '../lib/emp-jwt.js'
 import { permissionsFor } from '../lib/permissions.js'
+import { ensureAdminUserProfile } from '../lib/bootstrap-profile.js'
 import { hashPin, isPinHashed, isValidPinFormat, verifyPin } from '../lib/pin.js'
 
 const loginSchema = z.object({
@@ -136,7 +137,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       const payload = await verifyAdminToken(token)
       const { data: profile, error } = await getDb()
         .from('user_profiles')
-        .select('id, role, display_name, is_super_admin')
+        .select('id, role, display_name, is_super_admin, email')
         .eq('id', payload.sub)
         .maybeSingle()
 
@@ -154,6 +155,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       let company_ids: string[] = []
       let company_id: string | null = null
       let company_role: string | null = null
+      let company_name: string | null = null
       {
         const { data: cMem } = await getDb()
           .from('company_members')
@@ -163,6 +165,14 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
         company_ids = (cMem ?? []).map(m => m.company_id).filter(Boolean)
         company_id = company_ids[0] ?? null
         company_role = (cMem ?? []).find(m => m.company_id === company_id)?.role ?? null
+        if (company_id) {
+          const { data: co } = await getDb()
+            .from('companies')
+            .select('name')
+            .eq('id', company_id)
+            .maybeSingle()
+          company_name = (co?.name as string | null) ?? null
+        }
       }
 
       let email_verified = false
@@ -180,6 +190,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
           company_id,
           company_ids,
           company_role,
+          company_name,
           role,
           display_name: (profile.display_name as string | null) ?? null,
           is_super_admin,
@@ -209,24 +220,20 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       return reply.code(401).send({ error: 'Invalid token' })
     }
 
-    const db = getDb()
-    const { data: existing } = await db
-      .from('user_profiles')
-      .select('id')
-      .eq('id', payload.sub)
-      .maybeSingle()
-
-    if (existing) return { ok: true, created: false }
-
     if (env.BLOCK_SELF_SERVE_BOOTSTRAP && !registrationAllowed()) {
-      return reply.code(403).send({
-        error: 'Self-serve registration is disabled on this server. Use an existing account or ask your company admin to add you.',
-        code: 'PUBLIC_REGISTRATION_DISABLED',
-      })
+      const db = getDb()
+      const { data: existing } = await db.from('user_profiles').select('id').eq('id', payload.sub).maybeSingle()
+      if (!existing) {
+        return reply.code(403).send({
+          error: 'Self-serve registration is disabled on this server. Use an existing account or ask your company admin to add you.',
+          code: 'PUBLIC_REGISTRATION_DISABLED',
+        })
+      }
     }
 
+    const db = getDb()
     const { data: authData, error: authErr } = await db.auth.getUser(token)
-    if (authErr || !authData.user) {
+    if (authErr || !authData.user || authData.user.id !== payload.sub) {
       return reply.code(401).send({ error: 'Could not load auth user' })
     }
 
@@ -236,36 +243,48 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     const email = u.email ?? payload.email ?? null
     const phone = u.phone ?? null
 
-    // Company owner after onboarding — never platform super_admin via bootstrap
-    const profileRow: Record<string, unknown> = {
-      id: payload.sub,
-      role: 'admin',
+    const result = await ensureAdminUserProfile(db, {
+      userId: payload.sub,
       email,
-      display_name: displayName ?? (phone ? `+${phone.replace(/^\+/, '')}` : null),
-      is_active: true,
-      is_super_admin: false,
-    }
-
-    let { error: profileErr } = await db.from('user_profiles').upsert(profileRow, {
-      onConflict: 'id',
-      ignoreDuplicates: true,
+      displayName,
+      phone,
     })
-    if (profileErr && /column .* does not exist/i.test(profileErr.message)) {
-      const retry = await db.from('user_profiles').upsert(
-        { id: payload.sub, role: 'admin' },
-        { onConflict: 'id', ignoreDuplicates: true },
-      )
-      profileErr = retry.error
+    if (!result.ok) {
+      return reply.code(result.status).send({ error: result.error })
+    }
+    return { ok: true, created: result.created }
+  })
+
+  app.patch('/api/auth/profile', {
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const token = bearer(req)
+    if (!token) return reply.code(401).send({ error: 'Unauthorized' })
+
+    let payload: Awaited<ReturnType<typeof verifyAdminToken>>
+    try {
+      payload = await verifyAdminToken(token)
+    } catch {
+      return reply.code(401).send({ error: 'Invalid token' })
     }
 
-    if (profileErr) {
-      if (/duplicate key|unique constraint|23505/i.test(profileErr.message)) {
-        return { ok: true, created: false }
-      }
-      return reply.code(500).send({ error: profileErr.message })
+    const parsed = z.object({
+      display_name: z.string().min(1).max(120),
+    }).safeParse(req.body)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Display name must be 1–120 characters' })
     }
 
-    const { data: after } = await db.from('user_profiles').select('id').eq('id', payload.sub).maybeSingle()
-    return { ok: true, created: !!after }
+    const db = getDb()
+    const { data: updated, error } = await db
+      .from('user_profiles')
+      .update({ display_name: parsed.data.display_name.trim() })
+      .eq('id', payload.sub)
+      .select('id, display_name')
+      .maybeSingle()
+
+    if (error) return reply.code(500).send({ error: error.message })
+    if (!updated) return reply.code(404).send({ error: 'Profile not found' })
+    return { ok: true, display_name: updated.display_name }
   })
 }
