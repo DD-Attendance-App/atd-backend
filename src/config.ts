@@ -11,6 +11,29 @@ const envSchema = z.object({
   SUPABASE_JWT_SECRET: z.string().optional(),
   EMP_JWT_SECRET: z.string().min(16).default('dev-emp-jwt-secret-change-me'),
   EMP_JWT_TTL_HOURS: z.coerce.number().default(12),
+  /** Public self-serve signup → bootstrap-profile. Keep false until tenant isolation tests pass. */
+  PUBLIC_REGISTRATION: z
+    .string()
+    .default('false')
+    .transform(v => /^(1|true|yes)$/i.test(v.trim())),
+  /** Local/staging only: allow bootstrap-profile without PUBLIC_REGISTRATION. Never enable in production. */
+  DEV_REGISTRATION: z
+    .string()
+    .default('false')
+    .transform(v => /^(1|true|yes)$/i.test(v.trim())),
+  AUTH_PHONE_ENABLED: z
+    .string()
+    .default('false')
+    .transform(v => /^(1|true|yes)$/i.test(v.trim())),
+  /**
+   * After companies migration is applied and verified, set true.
+   * Fail-closed: missing company_members / invalid membership / DB errors → 403/500, never unrestricted.
+   * false = P0 warehouse-scoped legacy (safe to deploy without migration).
+   */
+  TENANT_MODE: z
+    .string()
+    .default('false')
+    .transform(v => /^(1|true|yes)$/i.test(v.trim())),
 })
 
 const parsed = envSchema.safeParse(process.env)
@@ -26,6 +49,10 @@ if (
   && (!env.EMP_JWT_SECRET || env.EMP_JWT_SECRET === 'dev-emp-jwt-secret-change-me' || env.EMP_JWT_SECRET.length < 24)
 ) {
   throw new Error('EMP_JWT_SECRET must be a strong random string in production (min 24 chars)')
+}
+
+if (env.NODE_ENV === 'production' && env.DEV_REGISTRATION) {
+  throw new Error('DEV_REGISTRATION cannot be enabled in production')
 }
 
 export function assertDbConfigured(): void {

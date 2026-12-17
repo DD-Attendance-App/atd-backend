@@ -2,7 +2,11 @@ import type { FastifyPluginAsync } from 'fastify'
 import { z } from 'zod'
 import { getDb } from '../db/supabase.js'
 import { computeEmployeeSalary, salaryToDbRow } from '../services/salary.js'
-import { assertEmployeeWarehouseAccess, resolveWarehouseFilter } from '../lib/warehouse-scope.js'
+import {
+  applyAdminCompanyEq,
+  assertEmployeeWarehouseAccess,
+  resolveWarehouseFilter,
+} from '../lib/warehouse-scope.js'
 
 export const salaryRoutes: FastifyPluginAsync = async (app) => {
   app.addHook('preHandler', app.authenticateAdmin)
@@ -19,11 +23,14 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
     if (!scope.ok) return
 
     const db = getDb()
-    let empQuery = db
-      .from('employees')
-      .select('id, emp_code, name, monthly_salary, warehouse_id, warehouses(id, code, name)')
-      .eq('is_active', true)
-      .order('emp_code')
+    let empQuery = applyAdminCompanyEq(
+      db
+        .from('employees')
+        .select('id, emp_code, name, monthly_salary, warehouse_id, warehouses(id, code, name)')
+        .eq('is_active', true)
+        .order('emp_code'),
+      req.admin!,
+    )
     if (scope.filterIds?.length === 1) empQuery = empQuery.eq('warehouse_id', scope.filterIds[0])
     else if (scope.filterIds && scope.filterIds.length > 1) empQuery = empQuery.in('warehouse_id', scope.filterIds)
     const { data: employees, error } = await empQuery

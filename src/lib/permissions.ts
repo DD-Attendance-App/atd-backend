@@ -34,7 +34,7 @@ const ROLE_PERMS: Record<AppRole | WarehouseRole, Permission[]> = {
     'dashboard:view', 'attendance:view', 'attendance:edit',
     'salary:view', 'salary:edit', 'employees:view', 'employees:edit',
     'requests:view', 'requests:review', 'settings:view', 'settings:edit',
-    'reports:export', 'users:manage',
+    'reports:export', 'org:manage', 'users:manage',
   ],
   manager: [
     'dashboard:view', 'attendance:view', 'attendance:edit',

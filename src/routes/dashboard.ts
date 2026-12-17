@@ -1,6 +1,6 @@
 import type { FastifyPluginAsync } from 'fastify'
 import { getDb } from '../db/supabase.js'
-import { resolveWarehouseFilter } from '../lib/warehouse-scope.js'
+import { applyAdminCompanyEq, resolveWarehouseFilter } from '../lib/warehouse-scope.js'
 
 export const dashboardRoutes: FastifyPluginAsync = async (app) => {
   app.get('/api/admin/dashboard', {
@@ -16,17 +16,33 @@ export const dashboardRoutes: FastifyPluginAsync = async (app) => {
     const month = today.getMonth() + 1
     const year = today.getFullYear()
 
+    const admin = req.admin!
     let empIds: string[] | null = null
-    if (scope.filterIds) {
-      let eq = db.from('employees').select('id').eq('is_active', true)
-      if (scope.filterIds.length === 1) eq = eq.eq('warehouse_id', scope.filterIds[0])
-      else eq = eq.in('warehouse_id', scope.filterIds)
+    if (scope.filterIds || admin.company_id) {
+      let eq = applyAdminCompanyEq(db.from('employees').select('id').eq('is_active', true), admin)
+      if (scope.filterIds?.length === 1) eq = eq.eq('warehouse_id', scope.filterIds[0])
+      else if (scope.filterIds && scope.filterIds.length > 1) eq = eq.in('warehouse_id', scope.filterIds)
       const { data: emps, error } = await eq
-      if (error) return reply.code(500).send({ error: error.message })
-      empIds = (emps ?? []).map(e => e.id)
+      if (error) {
+        if (/column .*company_id/i.test(error.message)) {
+          let fb = db.from('employees').select('id').eq('is_active', true)
+          if (scope.filterIds?.length === 1) fb = fb.eq('warehouse_id', scope.filterIds[0])
+          else if (scope.filterIds && scope.filterIds.length > 1) fb = fb.in('warehouse_id', scope.filterIds)
+          const retry = await fb
+          if (retry.error) return reply.code(500).send({ error: retry.error.message })
+          empIds = (retry.data ?? []).map((e: { id: string }) => e.id)
+        } else {
+          return reply.code(500).send({ error: error.message })
+        }
+      } else {
+        empIds = (emps ?? []).map((e: { id: string }) => e.id)
+      }
     }
 
-    let empCountQ = db.from('employees').select('*', { count: 'exact', head: true }).eq('is_active', true)
+    let empCountQ = applyAdminCompanyEq(
+      db.from('employees').select('*', { count: 'exact', head: true }).eq('is_active', true),
+      admin,
+    )
     if (scope.filterIds?.length === 1) empCountQ = empCountQ.eq('warehouse_id', scope.filterIds[0])
     else if (scope.filterIds && scope.filterIds.length > 1) empCountQ = empCountQ.in('warehouse_id', scope.filterIds)
 

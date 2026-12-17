@@ -58,18 +58,45 @@ export function assertWarehouseAccess(
   return true
 }
 
-/** Load employee warehouse_id and assert access. Returns warehouse_id or null if replied with error. */
+/** Apply company_id filter when admin has an active company (non-platform). */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Supabase builders blow TS recursion limits
+export function applyAdminCompanyEq(query: any, admin: AdminUser, column = 'company_id') {
+  if (admin.company_id && !canAccessAllWarehouses(admin)) {
+    return query.eq(column, admin.company_id)
+  }
+  return query
+}
+
+/** Load employee warehouse_id (+ company) and assert access. */
 export async function assertEmployeeWarehouseAccess(
   req: FastifyRequest,
   reply: FastifyReply,
   employeeId: string,
-): Promise<{ ok: true; warehouse_id: string | null } | { ok: false }> {
+): Promise<{ ok: true; warehouse_id: string | null; company_id: string | null } | { ok: false }> {
   const { data: emp, error } = await getDb()
     .from('employees')
-    .select('id, warehouse_id')
+    .select('id, warehouse_id, company_id')
     .eq('id', employeeId)
     .maybeSingle()
   if (error) {
+    // Pre-migration DBs may lack company_id
+    if (/column .*company_id/i.test(error.message)) {
+      const fallback = await getDb()
+        .from('employees')
+        .select('id, warehouse_id')
+        .eq('id', employeeId)
+        .maybeSingle()
+      if (fallback.error) {
+        reply.code(500).send({ error: fallback.error.message })
+        return { ok: false }
+      }
+      if (!fallback.data) {
+        reply.code(404).send({ error: 'Employee not found' })
+        return { ok: false }
+      }
+      if (!assertWarehouseAccess(req, reply, fallback.data.warehouse_id ?? null)) return { ok: false }
+      return { ok: true, warehouse_id: fallback.data.warehouse_id ?? null, company_id: null }
+    }
     reply.code(500).send({ error: error.message })
     return { ok: false }
   }
@@ -77,21 +104,49 @@ export async function assertEmployeeWarehouseAccess(
     reply.code(404).send({ error: 'Employee not found' })
     return { ok: false }
   }
+  const admin = req.admin!
+  if (
+    emp.company_id
+    && admin.company_id
+    && !canAccessAllWarehouses(admin)
+    && emp.company_id !== admin.company_id
+  ) {
+    reply.code(403).send({ error: 'Forbidden — employee belongs to another company' })
+    return { ok: false }
+  }
   if (!assertWarehouseAccess(req, reply, emp.warehouse_id ?? null)) return { ok: false }
-  return { ok: true, warehouse_id: emp.warehouse_id ?? null }
+  return {
+    ok: true,
+    warehouse_id: emp.warehouse_id ?? null,
+    company_id: (emp.company_id as string | null) ?? null,
+  }
 }
 
-/** Load expense trip + employee warehouse and assert access. */
+/** Load expense trip + employee warehouse/company and assert access. */
 export async function assertTripWarehouseAccess(
   req: FastifyRequest,
   reply: FastifyReply,
   tripId: string,
-): Promise<{ ok: true; trip: { id: string; status: string; employee_id: string }; warehouse_id: string | null } | { ok: false }> {
-  const { data: trip, error } = await getDb()
+): Promise<{
+  ok: true
+  trip: { id: string; status: string; employee_id: string }
+  warehouse_id: string | null
+  company_id: string | null
+} | { ok: false }> {
+  let { data: trip, error } = await getDb()
     .from('expense_trips')
-    .select('id, status, employee_id, employees(warehouse_id)')
+    .select('id, status, employee_id, company_id, employees(warehouse_id, company_id)')
     .eq('id', tripId)
     .maybeSingle()
+  if (error && /column .*company_id/i.test(error.message)) {
+    const retry = await getDb()
+      .from('expense_trips')
+      .select('id, status, employee_id, employees(warehouse_id)')
+      .eq('id', tripId)
+      .maybeSingle()
+    trip = retry.data as typeof trip
+    error = retry.error
+  }
   if (error) {
     reply.code(500).send({ error: error.message })
     return { ok: false }
@@ -100,13 +155,31 @@ export async function assertTripWarehouseAccess(
     reply.code(404).send({ error: 'Trip not found' })
     return { ok: false }
   }
-  const emp = trip.employees as { warehouse_id?: string | null } | { warehouse_id?: string | null }[] | null
+  const emp = trip.employees as
+    | { warehouse_id?: string | null; company_id?: string | null }
+    | { warehouse_id?: string | null; company_id?: string | null }[]
+    | null
   const one = Array.isArray(emp) ? emp[0] : emp
   const warehouse_id = one?.warehouse_id ?? null
+  const company_id =
+    (trip as { company_id?: string | null }).company_id
+    ?? one?.company_id
+    ?? null
+  const admin = req.admin!
+  if (
+    company_id
+    && admin.company_id
+    && !canAccessAllWarehouses(admin)
+    && company_id !== admin.company_id
+  ) {
+    reply.code(403).send({ error: 'Forbidden — trip belongs to another company' })
+    return { ok: false }
+  }
   if (!assertWarehouseAccess(req, reply, warehouse_id)) return { ok: false }
   return {
     ok: true,
     trip: { id: trip.id, status: trip.status, employee_id: trip.employee_id },
     warehouse_id,
+    company_id,
   }
 }

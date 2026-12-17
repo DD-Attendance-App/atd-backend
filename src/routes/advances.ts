@@ -1,7 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify'
 import { z } from 'zod'
 import { getDb } from '../db/supabase.js'
-import { assertEmployeeWarehouseAccess } from '../lib/warehouse-scope.js'
+import { applyAdminCompanyEq, assertEmployeeWarehouseAccess } from '../lib/warehouse-scope.js'
 
 export const advanceRoutes: FastifyPluginAsync = async (app) => {
   app.addHook('preHandler', app.authenticateAdmin)
@@ -22,12 +22,19 @@ export const advanceRoutes: FastifyPluginAsync = async (app) => {
     const { data, error } = await query
     if (error) throw error
 
-    // When listing without employee_id, filter to allowed warehouses
+    // When listing without employee_id, filter to allowed company + warehouses
     if (!q.employee_id && !req.admin!.is_super_admin) {
-      const ids = req.admin!.warehouse_ids
+      const admin = req.admin!
+      const ids = admin.warehouse_ids
       if (ids.length === 0) return reply.code(403).send({ error: 'No warehouse assigned' })
-      const { data: emps } = await getDb().from('employees').select('id').in('warehouse_id', ids)
-      const allowed = new Set((emps ?? []).map(e => e.id))
+      let empQ = applyAdminCompanyEq(getDb().from('employees').select('id').in('warehouse_id', ids), admin)
+      const { data: emps, error: empErr } = await empQ
+      if (empErr && /column .*company_id/i.test(empErr.message)) {
+        const retry = await getDb().from('employees').select('id').in('warehouse_id', ids)
+        const allowed = new Set((retry.data ?? []).map((e: { id: string }) => e.id))
+        return { advances: (data ?? []).filter(a => allowed.has(a.employee_id)) }
+      }
+      const allowed = new Set((emps ?? []).map((e: { id: string }) => e.id))
       return { advances: (data ?? []).filter(a => allowed.has(a.employee_id)) }
     }
 

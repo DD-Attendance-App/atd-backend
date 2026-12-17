@@ -17,6 +17,8 @@ import { warehouseRoutes } from './routes/warehouses.js'
 import { teamRoutes } from './routes/team.js'
 import { employeeHistoryRoutes } from './routes/employee-history.js'
 import { expenseRoutes } from './routes/expenses.js'
+import { onboardingRoutes } from './routes/onboarding.js'
+import { platformRoutes } from './routes/platform.js'
 
 export async function buildApp() {
   const app = Fastify({
@@ -27,7 +29,7 @@ export async function buildApp() {
     origin: env.CORS_ORIGIN.split(',').map(s => s.trim()),
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Company-Id'],
   })
 
   await app.register(rateLimit, {
@@ -51,6 +53,8 @@ export async function buildApp() {
   await app.register(employeeHistoryRoutes)
   await app.register(expenseRoutes)
   await app.register(employeePortalRoutes)
+  await app.register(onboardingRoutes)
+  await app.register(platformRoutes)
 
   app.setErrorHandler((err, _req, reply) => {
     app.log.error(err)

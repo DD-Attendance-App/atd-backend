@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify'
 import { z } from 'zod'
 import { getDb } from '../db/supabase.js'
+import { getReadCompanyFilter, getWriteCompanyId } from '../lib/tenant-context.js'
 import { assertEmployeeWarehouseAccess } from '../lib/warehouse-scope.js'
 import {
   computeRuleForEmployees,
@@ -155,34 +156,42 @@ export const employeeHistoryRoutes: FastifyPluginAsync = async (app) => {
     return { bank: data }
   })
 
-  // ── Leave bonus rules (custom settings) ──────────────────
+  // ── Leave bonus rules (tenant-scoped when company_id present) ──
   app.get('/api/admin/leave-bonus-rules', {
     preHandler: [app.requirePermission('settings:view')],
-  }, async (_req, reply) => {
-    const { data, error } = await getDb()
-      .from('leave_bonus_rules')
-      .select('*')
-      .order('period_start', { ascending: false })
-    if (error) return reply.code(500).send({ error: error.message })
+  }, async (req, reply) => {
+    const scope = await getReadCompanyFilter(req, reply)
+    if (!scope.ok) return
+    let query = getDb().from('leave_bonus_rules').select('*').order('period_start', { ascending: false })
+    if (!scope.legacy && scope.companyId) query = query.eq('company_id', scope.companyId)
+    const { data, error } = await query
+    if (error) {
+      if (/column .*company_id/i.test(error.message)) {
+        const fb = await getDb().from('leave_bonus_rules').select('*').order('period_start', { ascending: false })
+        if (fb.error) return reply.code(500).send({ error: fb.error.message })
+        return { rules: fb.data ?? [] }
+      }
+      return reply.code(500).send({ error: error.message })
+    }
     return { rules: data ?? [] }
   })
 
   app.post('/api/admin/leave-bonus-rules', {
     preHandler: [app.requirePermission('settings:edit')],
   }, async (req, reply) => {
+    const scope = await getWriteCompanyId(req, reply)
+    if (!scope.ok) return
     const parsed = ruleSchema.safeParse(req.body)
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
     const body = parsed.data
-    const { data, error } = await getDb()
-      .from('leave_bonus_rules')
-      .insert({
-        ...body,
-        code: body.code.trim().toUpperCase(),
-        count_statuses: body.count_statuses?.length ? body.count_statuses : ['L'],
-        is_active: body.is_active ?? true,
-      })
-      .select('*')
-      .single()
+    const row: Record<string, unknown> = {
+      ...body,
+      code: body.code.trim().toUpperCase(),
+      count_statuses: body.count_statuses?.length ? body.count_statuses : ['L'],
+      is_active: body.is_active ?? true,
+    }
+    if (!scope.legacy && scope.companyId) row.company_id = scope.companyId
+    const { data, error } = await getDb().from('leave_bonus_rules').insert(row).select('*').single()
     if (error) return reply.code(400).send({ error: error.message })
     return { rule: data }
   })
@@ -190,17 +199,16 @@ export const employeeHistoryRoutes: FastifyPluginAsync = async (app) => {
   app.patch('/api/admin/leave-bonus-rules/:id', {
     preHandler: [app.requirePermission('settings:edit')],
   }, async (req, reply) => {
+    const scope = await getWriteCompanyId(req, reply)
+    if (!scope.ok) return
     const { id } = req.params as { id: string }
     const parsed = ruleSchema.partial().safeParse(req.body)
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
     const patch = { ...parsed.data }
     if (patch.code) patch.code = patch.code.trim().toUpperCase()
-    const { data, error } = await getDb()
-      .from('leave_bonus_rules')
-      .update(patch)
-      .eq('id', id)
-      .select('*')
-      .single()
+    let query = getDb().from('leave_bonus_rules').update(patch).eq('id', id)
+    if (!scope.legacy && scope.companyId) query = query.eq('company_id', scope.companyId)
+    const { data, error } = await query.select('*').single()
     if (error) return reply.code(400).send({ error: error.message })
     return { rule: data }
   })
@@ -208,8 +216,12 @@ export const employeeHistoryRoutes: FastifyPluginAsync = async (app) => {
   app.delete('/api/admin/leave-bonus-rules/:id', {
     preHandler: [app.requirePermission('settings:edit')],
   }, async (req, reply) => {
+    const scope = await getWriteCompanyId(req, reply)
+    if (!scope.ok) return
     const { id } = req.params as { id: string }
-    const { error } = await getDb().from('leave_bonus_rules').delete().eq('id', id)
+    let del = getDb().from('leave_bonus_rules').delete().eq('id', id)
+    if (!scope.legacy && scope.companyId) del = del.eq('company_id', scope.companyId)
+    const { error } = await del
     if (error) return reply.code(400).send({ error: error.message })
     return { ok: true }
   })
@@ -217,18 +229,32 @@ export const employeeHistoryRoutes: FastifyPluginAsync = async (app) => {
   app.post('/api/admin/leave-bonus-rules/:id/compute', {
     preHandler: [app.requirePermission('salary:edit')],
   }, async (req, reply) => {
+    const scope = await getWriteCompanyId(req, reply)
+    if (!scope.ok) return
     const { id } = req.params as { id: string }
     const body = (req.body ?? {}) as { employee_ids?: string[] }
-    const { data: rule, error } = await getDb()
-      .from('leave_bonus_rules')
-      .select('*')
-      .eq('id', id)
-      .maybeSingle()
+    let ruleQ = getDb().from('leave_bonus_rules').select('*').eq('id', id)
+    if (!scope.legacy && scope.companyId) ruleQ = ruleQ.eq('company_id', scope.companyId)
+    const { data: rule, error } = await ruleQ.maybeSingle()
     if (error) return reply.code(500).send({ error: error.message })
     if (!rule) return reply.code(404).send({ error: 'Rule not found' })
 
     try {
-      const results = await computeRuleForEmployees(rule as LeaveBonusRule, body.employee_ids)
+      // Prefer explicit employee_ids; never compute across all tenants without filter
+      const ids = body.employee_ids
+      if (!ids?.length && !scope.legacy && scope.companyId) {
+        const { data: emps } = await getDb()
+          .from('employees')
+          .select('id')
+          .eq('company_id', scope.companyId)
+          .eq('is_active', true)
+        const results = await computeRuleForEmployees(
+          rule as LeaveBonusRule,
+          (emps ?? []).map(e => e.id),
+        )
+        return { results, count: results.length }
+      }
+      const results = await computeRuleForEmployees(rule as LeaveBonusRule, ids)
       return { results, count: results.length }
     } catch (err) {
       return reply.code(500).send({ error: err instanceof Error ? err.message : 'Compute failed' })

@@ -1,6 +1,8 @@
 import type { FastifyPluginAsync } from 'fastify'
 import { z } from 'zod'
 import { getDb } from '../db/supabase.js'
+import { getWriteCompanyId } from '../lib/tenant-context.js'
+import { assertWarehouseAccess, canAccessAllWarehouses } from '../lib/warehouse-scope.js'
 
 function isMissingRelation(message: string) {
   return /relation .* does not exist|Could not find the table/i.test(message)
@@ -12,11 +14,13 @@ export const warehouseRoutes: FastifyPluginAsync = async (app) => {
   }, async (req, reply) => {
     let query = getDb()
       .from('warehouses')
-      .select('id, code, name, address, is_active, created_at')
+      .select('id, code, name, address, is_active, created_at, company_id')
       .order('name')
 
     const admin = req.admin!
-    if (!admin.is_super_admin) {
+    if (admin.company_id && !canAccessAllWarehouses(admin)) {
+      query = query.eq('company_id', admin.company_id)
+    } else if (!admin.is_super_admin) {
       if (admin.warehouse_ids.length === 0) {
         return { warehouses: [], setupRequired: false }
       }
@@ -29,6 +33,16 @@ export const warehouseRoutes: FastifyPluginAsync = async (app) => {
       if (isMissingRelation(error.message)) {
         return { warehouses: [], setupRequired: true, message: error.message }
       }
+      if (/column .*company_id/i.test(error.message)) {
+        let q2 = getDb().from('warehouses').select('id, code, name, address, is_active, created_at').order('name')
+        if (!admin.is_super_admin) {
+          if (admin.warehouse_ids.length === 0) return { warehouses: [], setupRequired: false }
+          q2 = q2.in('id', admin.warehouse_ids)
+        }
+        const retry = await q2
+        if (retry.error) return reply.code(500).send({ error: retry.error.message })
+        return { warehouses: retry.data ?? [], setupRequired: false }
+      }
       return reply.code(500).send({ error: error.message })
     }
     return { warehouses: data ?? [], setupRequired: false }
@@ -37,6 +51,9 @@ export const warehouseRoutes: FastifyPluginAsync = async (app) => {
   app.post('/api/admin/warehouses', {
     preHandler: [app.authenticateAdmin, app.requirePermission('org:manage')],
   }, async (req, reply) => {
+    const scope = await getWriteCompanyId(req, reply)
+    if (!scope.ok) return
+
     const schema = z.object({
       code: z.string().min(1),
       name: z.string().min(1),
@@ -47,14 +64,17 @@ export const warehouseRoutes: FastifyPluginAsync = async (app) => {
 
     const clean = parsed.data.code.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 12)
     const db = getDb()
+    const insertRow: Record<string, unknown> = {
+      code: clean,
+      name: parsed.data.name,
+      address: parsed.data.address || null,
+      is_active: true,
+    }
+    if (!scope.legacy && scope.companyId) insertRow.company_id = scope.companyId
+
     const { data, error } = await db
       .from('warehouses')
-      .insert({
-        code: clean,
-        name: parsed.data.name,
-        address: parsed.data.address || null,
-        is_active: true,
-      })
+      .insert(insertRow)
       .select('id, code, name, address, is_active')
       .single()
 
@@ -83,6 +103,8 @@ export const warehouseRoutes: FastifyPluginAsync = async (app) => {
     preHandler: [app.authenticateAdmin, app.requirePermission('org:manage')],
   }, async (req, reply) => {
     const { id } = req.params as { id: string }
+    if (!assertWarehouseAccess(req, reply, id)) return
+
     const schema = z.object({
       name: z.string().optional(),
       address: z.string().optional().nullable(),

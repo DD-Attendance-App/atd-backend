@@ -11,7 +11,12 @@ import {
   workbookBuffer,
 } from '../lib/excel-style.js'
 import { readMultipartFile, uploadExpenseProof } from '../lib/expense-proofs.js'
-import { assertTripWarehouseAccess, assertWarehouseAccess, resolveWarehouseFilter } from '../lib/warehouse-scope.js'
+import {
+  applyAdminCompanyEq,
+  assertTripWarehouseAccess,
+  assertWarehouseAccess,
+  resolveWarehouseFilter,
+} from '../lib/warehouse-scope.js'
 
 const tripSchema = z.object({
   employee_id: z.string().uuid(),
@@ -98,15 +103,28 @@ function excelDate(v: unknown): string | null {
 }
 
 async function assertEmpOwnsOpenTrip(empId: string, tripId: string) {
-  const { data: trip } = await getDb()
+  let { data: trip, error } = await getDb()
     .from('expense_trips')
-    .select('id, status, employee_id')
+    .select('id, status, employee_id, company_id')
     .eq('id', tripId)
     .eq('employee_id', empId)
     .maybeSingle()
+  if (error && /column .*company_id/i.test(error.message)) {
+    const retry = await getDb()
+      .from('expense_trips')
+      .select('id, status, employee_id')
+      .eq('id', tripId)
+      .eq('employee_id', empId)
+      .maybeSingle()
+    trip = retry.data as typeof trip
+  }
   if (!trip) return { ok: false as const, error: 'Not found', code: 404 }
   if (trip.status !== 'open') return { ok: false as const, error: 'Trip is not open for edits', code: 400 }
-  return { ok: true as const, trip }
+  return {
+    ok: true as const,
+    trip,
+    company_id: (trip as { company_id?: string | null }).company_id ?? null,
+  }
 }
 
 export const expenseRoutes: FastifyPluginAsync = async (app) => {
@@ -122,17 +140,28 @@ export const expenseRoutes: FastifyPluginAsync = async (app) => {
     const scope = resolveWarehouseFilter(req.admin!, q.warehouse_id, reply)
     if (!scope.ok) return
 
-    let query = getDb()
-      .from('expense_trips')
-      .select('*, employees!inner(id, emp_code, name, warehouse_id)')
-      .order('start_date', { ascending: false })
-    if (q.employee_id) query = query.eq('employee_id', q.employee_id)
-    if (q.status) query = query.eq('status', q.status)
-    if (scope.filterIds?.length === 1) query = query.eq('employees.warehouse_id', scope.filterIds[0])
-    else if (scope.filterIds && scope.filterIds.length > 1) query = query.in('employees.warehouse_id', scope.filterIds)
-    if (q.category) query = query.eq('category', q.category)
+    const admin = req.admin!
 
-    const { data, error } = await query
+    const buildListQuery = (withCompany: boolean) => {
+      let query = getDb()
+        .from('expense_trips')
+        .select('*, employees!inner(id, emp_code, name, warehouse_id)')
+        .order('start_date', { ascending: false })
+      if (q.employee_id) query = query.eq('employee_id', q.employee_id)
+      if (q.status) query = query.eq('status', q.status)
+      if (scope.filterIds?.length === 1) query = query.eq('employees.warehouse_id', scope.filterIds[0])
+      else if (scope.filterIds && scope.filterIds.length > 1) {
+        query = query.in('employees.warehouse_id', scope.filterIds)
+      }
+      if (withCompany) query = applyAdminCompanyEq(query, admin)
+      if (q.category) query = query.eq('category', q.category)
+      return query
+    }
+
+    let { data, error } = await buildListQuery(true)
+    if (error && /column .*company_id/i.test(error.message)) {
+      ;({ data, error } = await buildListQuery(false))
+    }
     if (error) return reply.code(500).send({ error: error.message })
 
     const trips = data ?? []
@@ -245,6 +274,7 @@ export const expenseRoutes: FastifyPluginAsync = async (app) => {
         filename: part.filename,
         mime: part.mime,
         buffer: part.buffer,
+        companyId: access.company_id ?? req.admin?.company_id ?? null,
       })
       return uploaded
     } catch (e) {
@@ -693,6 +723,7 @@ export const expenseRoutes: FastifyPluginAsync = async (app) => {
         filename: part.filename,
         mime: part.mime,
         buffer: part.buffer,
+        companyId: owned.company_id ?? null,
       })
       return uploaded
     } catch (e) {

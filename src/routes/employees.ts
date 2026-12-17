@@ -73,9 +73,13 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
     const legacySelect = 'id, emp_code, name, phone, monthly_salary, per_day_rate, joining_date, is_active, login_pin, warehouse_id, warehouses(id, code, name)'
 
     const applyScope = <T extends { eq: Function; in: Function }>(query: T) => {
-      if (scope.filterIds?.length === 1) return query.eq('warehouse_id', scope.filterIds[0])
-      if (scope.filterIds && scope.filterIds.length > 1) return query.in('warehouse_id', scope.filterIds)
-      return query
+      let q = query
+      if (req.admin?.company_id && !req.admin.is_super_admin) {
+        q = q.eq('company_id', req.admin.company_id) as T
+      }
+      if (scope.filterIds?.length === 1) return q.eq('warehouse_id', scope.filterIds[0])
+      if (scope.filterIds && scope.filterIds.length > 1) return q.in('warehouse_id', scope.filterIds)
+      return q
     }
 
     let query = applyScope(
@@ -137,6 +141,7 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
       archived_at: null,
       warehouse_id: body.warehouse_id ?? null,
     }
+    if (req.admin?.company_id) row.company_id = req.admin.company_id
     if (body.pin) row.login_pin = await hashPin(body.pin)
 
     const { data, error } = await getDb()

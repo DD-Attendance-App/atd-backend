@@ -11,7 +11,7 @@ import {
   styleHeaderRow,
   workbookBuffer,
 } from '../lib/excel-style.js'
-import { resolveWarehouseFilter } from '../lib/warehouse-scope.js'
+import { applyAdminCompanyEq, resolveWarehouseFilter } from '../lib/warehouse-scope.js'
 
 const MONTH_NAMES = [
   '', 'January', 'February', 'March', 'April', 'May', 'June',
@@ -100,10 +100,13 @@ export const reportRoutes: FastifyPluginAsync = async (app) => {
     const reportScope = warehouseTitle
     const warehouseId = scope.filterIds?.length === 1 ? scope.filterIds[0] : ''
 
-    let empQuery = db.from('employees')
-      .select('id, emp_code, name, monthly_salary, phone, joining_date, warehouse_id, warehouses(id, code, name)')
-      .eq('is_active', true)
-      .order('emp_code')
+    let empQuery = applyAdminCompanyEq(
+      db.from('employees')
+        .select('id, emp_code, name, monthly_salary, phone, joining_date, warehouse_id, warehouses(id, code, name)')
+        .eq('is_active', true)
+        .order('emp_code'),
+      req.admin!,
+    )
     if (scope.filterIds?.length === 1) empQuery = empQuery.eq('warehouse_id', scope.filterIds[0])
     else if (scope.filterIds && scope.filterIds.length > 1) empQuery = empQuery.in('warehouse_id', scope.filterIds)
 

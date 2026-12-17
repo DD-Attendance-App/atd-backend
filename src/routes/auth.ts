@@ -1,5 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify'
 import { z } from 'zod'
+import { env } from '../config.js'
+import { registrationAllowed } from '../lib/registration.js'
 import { getDb } from '../db/supabase.js'
 import { verifyAdminToken } from '../lib/admin-jwt.js'
 import { signEmpToken, verifyEmpToken } from '../lib/emp-jwt.js'
@@ -18,6 +20,39 @@ function bearer(req: { headers: { authorization?: string } }): string | null {
 }
 
 export const authRoutes: FastifyPluginAsync = async (app) => {
+  app.get('/api/auth/capabilities', async () => ({
+    registration: registrationAllowed(),
+    publicRegistration: env.PUBLIC_REGISTRATION,
+    devRegistration: env.NODE_ENV === 'development' && env.DEV_REGISTRATION,
+    phone: env.AUTH_PHONE_ENABLED,
+    google: true,
+  }))
+
+  /**
+   * Phase 2 — password recovery (Supabase email). Requires SMTP configured in Supabase.
+   * Does not reveal whether the email exists.
+   */
+  app.post('/api/auth/forgot-password', {
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const parsed = z.object({
+      email: z.string().email(),
+      redirectTo: z.string().url().optional(),
+    }).safeParse(req.body)
+    if (!parsed.success) return reply.code(400).send({ error: 'Valid email required' })
+
+    const db = getDb()
+    const redirectTo = parsed.data.redirectTo
+    const { error } = await db.auth.resetPasswordForEmail(parsed.data.email.toLowerCase(), {
+      redirectTo,
+    })
+    if (error) {
+      // Still return generic success to avoid account enumeration, but log server-side
+      req.log.warn({ err: error.message }, 'forgot-password provider error')
+    }
+    return { ok: true, message: 'If an account exists, a reset email has been sent.' }
+  })
+
   app.post('/api/auth/employee/login', {
     config: {
       rateLimit: { max: 20, timeWindow: '1 minute' },
@@ -101,7 +136,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       const payload = await verifyAdminToken(token)
       const { data: profile, error } = await getDb()
         .from('user_profiles')
-        .select('id, role')
+        .select('id, role, display_name, is_super_admin')
         .eq('id', payload.sub)
         .maybeSingle()
 
@@ -110,19 +145,44 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
         return reply.code(403).send({ error: 'Admin profile missing — create user_profiles row' })
       }
 
-      const role = profile.role === 'super_admin' ? 'super_admin'
-        : (profile.role || 'admin')
+      const is_super_admin = Boolean(profile.is_super_admin) || profile.role === 'super_admin'
+      const role = is_super_admin ? 'super_admin' : (profile.role || 'admin')
       if (role === 'employee') {
         return reply.code(403).send({ error: 'Forbidden — admin access required' })
       }
+
+      let company_ids: string[] = []
+      let company_id: string | null = null
+      let company_role: string | null = null
+      {
+        const { data: cMem } = await getDb()
+          .from('company_members')
+          .select('company_id, role, is_active')
+          .eq('user_id', profile.id)
+          .eq('is_active', true)
+        company_ids = (cMem ?? []).map(m => m.company_id).filter(Boolean)
+        company_id = company_ids[0] ?? null
+        company_role = (cMem ?? []).find(m => m.company_id === company_id)?.role ?? null
+      }
+
+      let email_verified = false
+      const { data: authRow } = await getDb().auth.getUser(token)
+      if (authRow.user) {
+        email_verified = Boolean(authRow.user.email_confirmed_at)
+      }
+
       return {
         type: 'admin' as const,
         user: {
           id: profile.id,
           email: payload.email,
+          email_verified,
+          company_id,
+          company_ids,
+          company_role,
           role,
-          display_name: null,
-          is_super_admin: role === 'super_admin',
+          display_name: (profile.display_name as string | null) ?? null,
+          is_super_admin,
           permissions: permissionsFor(role),
         },
       }
@@ -131,9 +191,13 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     }
   })
 
-  /** Create `user_profiles` for self-serve sign-up (email, Google, phone). Idempotent. */
+  /**
+   * Create minimal `user_profiles` for auth users who already exist in Auth.
+   * Does NOT grant platform privileges. New self-serve tenants remain gated by
+   * PUBLIC_REGISTRATION until isolation tests pass (invite-created users ok).
+   */
   app.post('/api/auth/bootstrap-profile', {
-    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
   }, async (req, reply) => {
     const token = bearer(req)
     if (!token) return reply.code(401).send({ error: 'Unauthorized' })
@@ -154,6 +218,13 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
 
     if (existing) return { ok: true, created: false }
 
+    if (!registrationAllowed()) {
+      return reply.code(403).send({
+        error: 'Self-serve registration is disabled on this server. Use an existing account or ask your company admin to add you.',
+        code: 'PUBLIC_REGISTRATION_DISABLED',
+      })
+    }
+
     const { data: authData, error: authErr } = await db.auth.getUser(token)
     if (authErr || !authData.user) {
       return reply.code(401).send({ error: 'Could not load auth user' })
@@ -165,6 +236,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     const email = u.email ?? payload.email ?? null
     const phone = u.phone ?? null
 
+    // Company owner after onboarding — never platform super_admin via bootstrap
     const profileRow: Record<string, unknown> = {
       id: payload.sub,
       role: 'admin',

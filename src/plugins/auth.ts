@@ -76,6 +76,39 @@ export const authPlugin = fp(async (app) => {
         }
       }
 
+      let company_ids: string[] = []
+      let company_id: string | null = null
+      let company_role: string | null = null
+      {
+        const { data: cMem, error: cErr } = await db
+          .from('company_members')
+          .select('company_id, role, is_active')
+          .eq('user_id', profile.id as string)
+          .eq('is_active', true)
+        if (cErr) {
+          if (!/relation .* does not exist|Could not find the table/i.test(cErr.message)) {
+            return reply.code(500).send({ error: cErr.message })
+          }
+          // Table missing → pre-tenant; leave empty (TENANT_MODE enforced in company-scope)
+        } else {
+          company_ids = (cMem ?? []).map(m => m.company_id).filter(Boolean)
+          const headerRaw = req.headers['x-company-id']
+          const requested = typeof headerRaw === 'string' ? headerRaw.trim() : ''
+          if (is_super_admin && requested) {
+            company_id = requested
+          } else if (requested && company_ids.includes(requested)) {
+            company_id = requested
+            company_role = (cMem ?? []).find(m => m.company_id === requested)?.role ?? null
+          } else if (company_ids.length === 1) {
+            company_id = company_ids[0]
+            company_role = (cMem ?? [])[0]?.role ?? null
+          } else if (company_ids.length > 1 && !requested) {
+            company_id = company_ids[0]
+            company_role = (cMem ?? []).find(m => m.company_id === company_id)?.role ?? null
+          }
+        }
+      }
+
       req.admin = {
         id: profile.id as string,
         email: (payload.email as string | undefined) ?? (profile.email as string | undefined),
@@ -84,6 +117,9 @@ export const authPlugin = fp(async (app) => {
         is_super_admin,
         permissions: permissionsFor(role),
         warehouse_ids,
+        company_ids,
+        company_id,
+        company_role,
       }
     } catch {
       return reply.code(401).send({ error: 'Invalid admin token' })
