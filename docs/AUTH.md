@@ -50,7 +50,8 @@ Optional later: send a non-blocking verification email without turning on mandat
 7. **Vercel frontend:** set `VITE_API_URL` to your HTTPS API (not empty). Rebuild after deploy.  
    Web build uses Vite `base: '/'` so `/auth/callback` loads JavaScript (relative `./` base breaks OAuth return on deep paths).
    - `http://localhost:5173/auth/callback`
-   - `https://localhost/auth/callback` (Android WebView if used)
+   - `https://localhost/auth/callback`
+   - `https://localhost/#/auth/callback` (**Capacitor Android** — hash routes)
 
 ### Phone OTP (sign-up + sign-in)
 1. Supabase → **Providers → Phone** → enable.

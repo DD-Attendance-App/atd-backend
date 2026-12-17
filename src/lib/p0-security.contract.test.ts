@@ -32,9 +32,9 @@ describe('P0 security source contracts', () => {
     expect(slice).toContain('assertWarehouseAccess')
   })
 
-  it('bootstrap-profile gated by registrationAllowed and never sets is_super_admin true', () => {
+  it('bootstrap-profile fail-closed when BLOCK_SELF_SERVE_BOOTSTRAP and never sets is_super_admin true', () => {
     const src = read('routes/auth.ts')
-    expect(src).toContain('registrationAllowed')
+    expect(src).toContain('BLOCK_SELF_SERVE_BOOTSTRAP')
     expect(src).toContain('PUBLIC_REGISTRATION_DISABLED')
     expect(src).toMatch(/is_super_admin:\s*false/)
     expect(src).not.toMatch(/is_super_admin:\s*true/)

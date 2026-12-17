@@ -21,7 +21,7 @@ function bearer(req: { headers: { authorization?: string } }): string | null {
 
 export const authRoutes: FastifyPluginAsync = async (app) => {
   app.get('/api/auth/capabilities', async () => ({
-    registration: registrationAllowed(),
+    registration: !env.BLOCK_SIGNUP_UI,
     publicRegistration: env.PUBLIC_REGISTRATION,
     devRegistration: env.NODE_ENV === 'development' && env.DEV_REGISTRATION,
     phone: env.AUTH_PHONE_ENABLED,
@@ -218,7 +218,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
 
     if (existing) return { ok: true, created: false }
 
-    if (!registrationAllowed()) {
+    if (env.BLOCK_SELF_SERVE_BOOTSTRAP && !registrationAllowed()) {
       return reply.code(403).send({
         error: 'Self-serve registration is disabled on this server. Use an existing account or ask your company admin to add you.',
         code: 'PUBLIC_REGISTRATION_DISABLED',

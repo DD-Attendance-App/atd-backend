@@ -25,6 +25,16 @@ const envSchema = z.object({
     .string()
     .default('false')
     .transform(v => /^(1|true|yes)$/i.test(v.trim())),
+  /** Hide sign-up UI via /api/auth/capabilities (bootstrap still allows authenticated new users). */
+  BLOCK_SIGNUP_UI: z
+    .string()
+    .default('false')
+    .transform(v => /^(1|true|yes)$/i.test(v.trim())),
+  /** Legacy kill-switch: block bootstrap-profile unless registrationAllowed(). */
+  BLOCK_SELF_SERVE_BOOTSTRAP: z
+    .string()
+    .default('false')
+    .transform(v => /^(1|true|yes)$/i.test(v.trim())),
   /**
    * After companies migration is applied and verified, set true.
    * Fail-closed: missing company_members / invalid membership / DB errors → 403/500, never unrestricted.
