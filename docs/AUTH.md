@@ -47,6 +47,8 @@ Optional later: send a non-blocking verification email without turning on mandat
 6. **URL configuration** → Site URL `https://ddatd-app.vercel.app` (or `http://localhost:5173` for local)  
    Redirect URLs include:
    - `https://ddatd-app.vercel.app/auth/callback`
+7. **Vercel frontend:** set `VITE_API_URL` to your HTTPS API (not empty). Rebuild after deploy.  
+   Web build uses Vite `base: '/'` so `/auth/callback` loads JavaScript (relative `./` base breaks OAuth return on deep paths).
    - `http://localhost:5173/auth/callback`
    - `https://localhost/auth/callback` (Android WebView if used)
 
