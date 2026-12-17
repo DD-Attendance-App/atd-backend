@@ -246,16 +246,26 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       is_super_admin: false,
     }
 
-    let { error: profileErr } = await db.from('user_profiles').insert(profileRow)
+    let { error: profileErr } = await db.from('user_profiles').upsert(profileRow, {
+      onConflict: 'id',
+      ignoreDuplicates: true,
+    })
     if (profileErr && /column .* does not exist/i.test(profileErr.message)) {
-      const retry = await db.from('user_profiles').insert({ id: payload.sub, role: 'admin' })
+      const retry = await db.from('user_profiles').upsert(
+        { id: payload.sub, role: 'admin' },
+        { onConflict: 'id', ignoreDuplicates: true },
+      )
       profileErr = retry.error
     }
 
     if (profileErr) {
+      if (/duplicate key|unique constraint|23505/i.test(profileErr.message)) {
+        return { ok: true, created: false }
+      }
       return reply.code(500).send({ error: profileErr.message })
     }
 
-    return { ok: true, created: true }
+    const { data: after } = await db.from('user_profiles').select('id').eq('id', payload.sub).maybeSingle()
+    return { ok: true, created: !!after }
   })
 }

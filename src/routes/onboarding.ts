@@ -7,6 +7,20 @@ function slugify(name: string) {
   return s || `company-${Date.now()}`
 }
 
+function friendlyWorkspaceError(message: string): string {
+  const m = message.trim()
+  if (/uq_warehouses_company_code|warehouses.*code|duplicate key.*code/i.test(m)) {
+    return 'This site code is already in use. Please choose another code.'
+  }
+  if (/duplicate key|unique constraint|23505/i.test(m)) {
+    return 'We could not create your workspace. Please try again.'
+  }
+  if (/violates|constraint|pkey/i.test(m) && m.length > 80) {
+    return 'We could not create your workspace. Please try again.'
+  }
+  return m
+}
+
 export const onboardingRoutes: FastifyPluginAsync = async (app) => {
   app.post('/api/admin/onboarding/workspace', {
     preHandler: [app.authenticateAdmin],
@@ -49,7 +63,7 @@ export const onboardingRoutes: FastifyPluginAsync = async (app) => {
 
       if (cErr) {
         if (!/relation .* does not exist|Could not find the table/i.test(cErr.message)) {
-          return reply.code(500).send({ error: cErr.message })
+          return reply.code(500).send({ error: friendlyWorkspaceError(cErr.message) })
         }
       } else {
         companyId = company.id
@@ -93,7 +107,9 @@ export const onboardingRoutes: FastifyPluginAsync = async (app) => {
           address: parsed.data.company_name.trim(),
           is_active: true,
         }).select('id, code, name, address, is_active').single()
-        if (retry.error) return reply.code(500).send({ error: retry.error.message })
+        if (retry.error) {
+          return reply.code(400).send({ error: friendlyWorkspaceError(retry.error.message) })
+        }
         await db.from('warehouse_members').upsert({
           warehouse_id: retry.data!.id,
           user_id: admin.id,
@@ -104,7 +120,8 @@ export const onboardingRoutes: FastifyPluginAsync = async (app) => {
         }
         return { warehouse: retry.data, company_id: companyId }
       }
-      return reply.code(500).send({ error: wErr.message })
+      const status = /duplicate key|unique constraint|23505|uq_warehouses/i.test(wErr.message) ? 400 : 500
+      return reply.code(status).send({ error: friendlyWorkspaceError(wErr.message) })
     }
 
     await db.from('warehouse_members').upsert({
