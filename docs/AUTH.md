@@ -51,7 +51,8 @@ Optional later: send a non-blocking verification email without turning on mandat
    Web build uses Vite `base: '/'` so `/auth/callback` loads JavaScript (relative `./` base breaks OAuth return on deep paths).
    - `http://localhost:5173/auth/callback`
    - `https://localhost/auth/callback`
-   - `https://localhost/#/auth/callback` (**Capacitor Android** — hash routes)
+   - `https://localhost/#/auth/callback` (Capacitor fallback)
+   - `com.attivro.attendance://auth/callback` (**Capacitor Android/iOS** — primary mobile OAuth return)
 
 ### Phone OTP (sign-up + sign-in)
 1. Supabase → **Providers → Phone** → enable.
