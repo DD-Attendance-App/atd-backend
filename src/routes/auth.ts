@@ -176,9 +176,15 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       }
 
       let email_verified = false
+      let auth_providers: string[] = []
       const { data: authRow } = await getDb().auth.getUser(token)
       if (authRow.user) {
         email_verified = Boolean(authRow.user.email_confirmed_at)
+        const identities = authRow.user.identities ?? []
+        auth_providers = identities.map(i => i.provider).filter(Boolean)
+        if (auth_providers.length === 0 && authRow.user.app_metadata?.provider) {
+          auth_providers = [String(authRow.user.app_metadata.provider)]
+        }
       }
 
       return {
@@ -187,6 +193,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
           id: profile.id,
           email: payload.email,
           email_verified,
+          auth_providers,
           company_id,
           company_ids,
           company_role,
@@ -286,5 +293,46 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     if (error) return reply.code(500).send({ error: error.message })
     if (!updated) return reply.code(404).send({ error: 'Profile not found' })
     return { ok: true, display_name: updated.display_name }
+  })
+
+  app.patch('/api/auth/employee/profile', {
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const token = bearer(req)
+    if (!token) return reply.code(401).send({ error: 'Unauthorized' })
+
+    let payload: Awaited<ReturnType<typeof verifyEmpToken>>
+    try {
+      payload = await verifyEmpToken(token)
+    } catch {
+      return reply.code(401).send({ error: 'Invalid token' })
+    }
+
+    const parsed = z.object({
+      name: z.string().min(1).max(120),
+    }).safeParse(req.body)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Name must be 1–120 characters' })
+    }
+
+    const db = getDb()
+    const { data: emp, error: readErr } = await db
+      .from('employees')
+      .select('id, is_active')
+      .eq('id', payload.emp_id)
+      .maybeSingle()
+    if (readErr) return reply.code(500).send({ error: readErr.message })
+    if (!emp?.is_active) return reply.code(403).send({ error: 'Employee account is not active' })
+
+    const { data: updated, error } = await db
+      .from('employees')
+      .update({ name: parsed.data.name.trim() })
+      .eq('id', payload.emp_id)
+      .select('id, name, emp_code')
+      .maybeSingle()
+
+    if (error) return reply.code(500).send({ error: error.message })
+    if (!updated) return reply.code(404).send({ error: 'Employee not found' })
+    return { ok: true, name: updated.name, emp_code: updated.emp_code }
   })
 }

@@ -19,7 +19,7 @@ export function friendlyWorkspaceError(message: string): string {
   return m
 }
 
-type WarehouseRow = { id: string; code: string; name: string; address: string | null; is_active: boolean }
+type WarehouseRow = { id: string; code: string; name: string; address: string | null; is_active: boolean; company_id?: string | null }
 
 export type WorkspaceCreateInput = {
   adminUserId: string
@@ -34,14 +34,47 @@ export type WorkspaceCreateResult =
 
 async function findWarehouseByCompanyCode(
   db: SupabaseClient,
-  companyId: string | null,
+  companyId: string,
   code: string,
 ): Promise<WarehouseRow | null> {
-  let q = db.from('warehouses').select('id, code, name, address, is_active').eq('code', code).limit(1)
-  if (companyId) q = q.eq('company_id', companyId)
-  const { data, error } = await q.maybeSingle()
+  const { data, error } = await db
+    .from('warehouses')
+    .select('id, code, name, address, is_active, company_id')
+    .eq('company_id', companyId)
+    .eq('code', code)
+    .maybeSingle()
   if (error || !data) return null
   return data as WarehouseRow
+}
+
+export async function userMayAccessWarehouse(
+  db: SupabaseClient,
+  warehouseId: string,
+  userId: string,
+  companyId: string | null,
+): Promise<boolean> {
+  const { data: wm } = await db
+    .from('warehouse_members')
+    .select('user_id')
+    .eq('warehouse_id', warehouseId)
+    .eq('user_id', userId)
+    .maybeSingle()
+  if (wm?.user_id) return true
+  if (!companyId) return false
+  const { data: wh } = await db
+    .from('warehouses')
+    .select('company_id')
+    .eq('id', warehouseId)
+    .maybeSingle()
+  if (!wh?.company_id || wh.company_id !== companyId) return false
+  const { data: cm } = await db
+    .from('company_members')
+    .select('company_id')
+    .eq('company_id', companyId)
+    .eq('user_id', userId)
+    .eq('is_active', true)
+    .maybeSingle()
+  return !!cm
 }
 
 async function ensureWarehouseMember(
@@ -61,9 +94,25 @@ async function markOnboardingDone(db: SupabaseClient, companyId: string | null) 
   await db.from('companies').update({ onboarding_step: 'done' }).eq('id', companyId)
 }
 
+async function finishWorkspace(
+  db: SupabaseClient,
+  warehouse: WarehouseRow,
+  userId: string,
+  companyId: string | null,
+  reused: boolean,
+): Promise<WorkspaceCreateResult> {
+  const allowed = await userMayAccessWarehouse(db, warehouse.id, userId, companyId)
+  if (!allowed) {
+    return { ok: false, status: 403, error: 'You do not have access to this workspace.' }
+  }
+  await ensureWarehouseMember(db, warehouse.id, userId)
+  await markOnboardingDone(db, companyId)
+  return { ok: true, warehouse, company_id: companyId, reused }
+}
+
 /**
- * Idempotent workspace bootstrap: safe on duplicate submit and concurrent requests.
- * Site codes are unique per company (not globally) when company_id column exists.
+ * Idempotent workspace bootstrap scoped to the authenticated user's company membership.
+ * Never reuses a warehouse in another tenant.
  */
 export async function createOrReuseWorkspace(
   db: SupabaseClient,
@@ -86,13 +135,10 @@ export async function createOrReuseWorkspace(
 
   if (existingMember?.company_id) {
     companyId = existingMember.company_id as string
-  }
-
-  const existingWh = await findWarehouseByCompanyCode(db, companyId, cleanCode)
-  if (existingWh) {
-    await ensureWarehouseMember(db, existingWh.id, adminUserId)
-    await markOnboardingDone(db, companyId)
-    return { ok: true, warehouse: existingWh, company_id: companyId, reused: true }
+    const owned = await findWarehouseByCompanyCode(db, companyId, cleanCode)
+    if (owned) {
+      return finishWorkspace(db, owned, adminUserId, companyId, true)
+    }
   }
 
   if (!companyId) {
@@ -122,6 +168,10 @@ export async function createOrReuseWorkspace(
         companyId = (memberRetry?.company_id as string | null) ?? null
         if (!companyId) {
           return { ok: false, status: 500, error: friendlyWorkspaceError(cErr.message) }
+        }
+        const owned = await findWarehouseByCompanyCode(db, companyId, cleanCode)
+        if (owned) {
+          return finishWorkspace(db, owned, adminUserId, companyId, true)
         }
       } else {
         return { ok: false, status: 500, error: friendlyWorkspaceError(cErr.message) }
@@ -154,7 +204,7 @@ export async function createOrReuseWorkspace(
   const { data: warehouse, error: wErr } = await db
     .from('warehouses')
     .insert(insertRow)
-    .select('id, code, name, address, is_active')
+    .select('id, code, name, address, is_active, company_id')
     .single()
 
   if (wErr) {
@@ -166,33 +216,24 @@ export async function createOrReuseWorkspace(
         is_active: true,
       }).select('id, code, name, address, is_active').single()
       if (retry.error) {
-        const reused = await findWarehouseByCompanyCode(db, null, cleanCode)
-        if (reused) {
-          await ensureWarehouseMember(db, reused.id, adminUserId)
-          await markOnboardingDone(db, companyId)
-          return { ok: true, warehouse: reused, company_id: companyId, reused: true }
+        if (companyId && /duplicate key|unique constraint|23505/i.test(retry.error.message)) {
+          return { ok: false, status: 400, error: friendlyWorkspaceError(retry.error.message) }
         }
         const status = /duplicate key|unique constraint|23505/i.test(retry.error.message) ? 400 : 500
         return { ok: false, status, error: friendlyWorkspaceError(retry.error.message) }
       }
-      await ensureWarehouseMember(db, retry.data!.id, adminUserId)
-      await markOnboardingDone(db, companyId)
-      return { ok: true, warehouse: retry.data as WarehouseRow, company_id: companyId, reused: false }
+      return finishWorkspace(db, retry.data as WarehouseRow, adminUserId, companyId, false)
     }
 
-    if (/duplicate key|unique constraint|23505|uq_warehouses/i.test(wErr.message)) {
+    if (/duplicate key|unique constraint|23505|uq_warehouses/i.test(wErr.message) && companyId) {
       const reused = await findWarehouseByCompanyCode(db, companyId, cleanCode)
       if (reused) {
-        await ensureWarehouseMember(db, reused.id, adminUserId)
-        await markOnboardingDone(db, companyId)
-        return { ok: true, warehouse: reused, company_id: companyId, reused: true }
+        return finishWorkspace(db, reused, adminUserId, companyId, true)
       }
       return { ok: false, status: 400, error: friendlyWorkspaceError(wErr.message) }
     }
     return { ok: false, status: 500, error: friendlyWorkspaceError(wErr.message) }
   }
 
-  await ensureWarehouseMember(db, warehouse.id, adminUserId)
-  await markOnboardingDone(db, companyId)
-  return { ok: true, warehouse: warehouse as WarehouseRow, company_id: companyId, reused: false }
+  return finishWorkspace(db, warehouse as WarehouseRow, adminUserId, companyId, false)
 }
