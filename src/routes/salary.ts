@@ -2,6 +2,7 @@ import type { FastifyPluginAsync } from 'fastify'
 import { z } from 'zod'
 import { getDb } from '../db/supabase.js'
 import { computeEmployeeSalary, salaryToDbRow } from '../services/salary.js'
+import { aggregateSalaryTotals } from '../lib/salary-totals.js'
 import {
   applyAdminCompanyEq,
   assertEmployeeWarehouseAccess,
@@ -51,15 +52,13 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
       })
     }
 
+    const totals = aggregateSalaryTotals(summaries)
+
     return {
       month,
       year,
       summaries,
-      totals: {
-        payable: summaries.reduce((s, r) => s + r.payableAmount, 0),
-        paid: summaries.reduce((s, r) => s + r.paidAmount, 0),
-        balance: summaries.reduce((s, r) => s + r.balanceAmount, 0),
-      },
+      totals,
     }
   })
 

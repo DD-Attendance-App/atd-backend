@@ -71,7 +71,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     const db = getDb()
     const { data: emp, error } = await db
       .from('employees')
-      .select('id, emp_code, name, login_pin, is_active, monthly_salary, per_day_rate')
+      .select('id, emp_code, name, login_pin, is_active, monthly_salary, per_day_rate, warehouse_id, warehouses(id, code, name)')
       .eq('emp_code', emp_code.trim())
       .maybeSingle()
 
@@ -94,6 +94,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     }
 
     const token = await signEmpToken({ emp_id: emp.id, emp_code: emp.emp_code })
+    const wh = Array.isArray(emp.warehouses) ? emp.warehouses[0] : emp.warehouses
     return {
       token,
       employee: {
@@ -102,6 +103,8 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
         name: emp.name,
         monthly_salary: emp.monthly_salary,
         per_day_rate: emp.per_day_rate,
+        warehouse: wh ?? null,
+        warehouse_name: wh?.name ?? null,
       },
     }
   })
@@ -115,10 +118,11 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       const payload = await verifyEmpToken(token)
       const { data: emp, error } = await getDb()
         .from('employees')
-        .select('id, emp_code, name, is_active')
+        .select('id, emp_code, name, is_active, warehouse_id, warehouses(id, code, name)')
         .eq('id', payload.emp_id)
         .maybeSingle()
       if (!error && emp?.is_active) {
+        const wh = Array.isArray(emp.warehouses) ? emp.warehouses[0] : emp.warehouses
         return {
           type: 'employee' as const,
           user: {
@@ -126,6 +130,8 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
             emp_code: emp.emp_code,
             name: emp.name,
             role: 'employee' as const,
+            warehouse: wh ?? null,
+            warehouse_name: wh?.name ?? null,
           },
         }
       }
