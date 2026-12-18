@@ -39,4 +39,9 @@ describe('warehouse-schema', () => {
     const db = mockDb({ warehouses: null })
     await expect(warehousesTableHasCompanyId(db as never)).resolves.toBe(true)
   })
+
+  it('throws on unexpected probe errors (no legacy fallback)', async () => {
+    const db = mockDb({ warehouses: 'connection failure' })
+    await expect(warehousesTableHasCompanyId(db as never)).rejects.toThrow(/probe failed/)
+  })
 })

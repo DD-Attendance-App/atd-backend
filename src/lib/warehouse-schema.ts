@@ -14,8 +14,7 @@ export async function warehousesTableHasCompanyId(db: SupabaseClient): Promise<b
     warehousesCompanyIdCached = false
     return false
   }
-  warehousesCompanyIdCached = false
-  return false
+  throw new Error(`Warehouse schema probe failed: ${error.message}`)
 }
 
 export function resetWarehouseSchemaCacheForTests(): void {

@@ -195,7 +195,12 @@ export async function createOrReuseWorkspace(
   db: SupabaseClient,
   input: WorkspaceCreateInput,
 ): Promise<WorkspaceCreateResult> {
-  const hasCompanyId = await warehousesTableHasCompanyId(db)
+  let hasCompanyId: boolean
+  try {
+    hasCompanyId = await warehousesTableHasCompanyId(db)
+  } catch {
+    return { ok: false, status: 503, error: 'Workspace setup is temporarily unavailable. Please try again.' }
+  }
   const cleanCode = input.code.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 12) || 'HQ'
   const siteLabel = input.siteName.trim()
   const whName = `${input.companyName.trim()} — ${siteLabel}`
