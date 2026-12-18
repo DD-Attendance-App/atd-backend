@@ -150,24 +150,24 @@ ALTER TABLE employee_bank_details ALTER COLUMN company_id SET NOT NULL;
 -- Inventory known global uniques and replace with tenant-scoped.
 
 -- warehouses.code
-DROP INDEX IF EXISTS warehouses_code_key;
 ALTER TABLE warehouses DROP CONSTRAINT IF EXISTS warehouses_code_key;
+DROP INDEX IF EXISTS warehouses_code_key;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_warehouses_company_code ON warehouses (company_id, code);
 
 -- employees.emp_code
-DROP INDEX IF EXISTS employees_emp_code_key;
 ALTER TABLE employees DROP CONSTRAINT IF EXISTS employees_emp_code_key;
+DROP INDEX IF EXISTS employees_emp_code_key;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_employees_company_emp_code ON employees (company_id, emp_code);
 
 -- attendance_settings.code
-DROP INDEX IF EXISTS attendance_settings_code_key;
 ALTER TABLE attendance_settings DROP CONSTRAINT IF EXISTS attendance_settings_code_key;
+DROP INDEX IF EXISTS attendance_settings_code_key;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_attendance_settings_company_code
   ON attendance_settings (company_id, code);
 
 -- leave_bonus_rules.code (explicit — must allow reuse across companies)
-DROP INDEX IF EXISTS leave_bonus_rules_code_key;
 ALTER TABLE leave_bonus_rules DROP CONSTRAINT IF EXISTS leave_bonus_rules_code_key;
+DROP INDEX IF EXISTS leave_bonus_rules_code_key;
 -- Also drop any standalone unique index solely on (code)
 DO $$
 DECLARE

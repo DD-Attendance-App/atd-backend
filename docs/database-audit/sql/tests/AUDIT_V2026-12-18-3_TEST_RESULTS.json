@@ -1,0 +1,60 @@
+{
+  "ran_at": "2026-12-18T07:06:52.084Z",
+  "results": [
+    {
+      "scenario": "legacy",
+      "fixture": "01-legacy.sql",
+      "status": "ok",
+      "duration_ms": 15747,
+      "audit_version": "2026-12-18.3",
+      "inferred_profile": "legacy_p0",
+      "transaction_read_only_actual": "on",
+      "ambiguous_signal": null,
+      "error": null
+    },
+    {
+      "scenario": "hybrid",
+      "fixture": "02-hybrid.sql",
+      "status": "ok",
+      "duration_ms": 24813,
+      "audit_version": "2026-12-18.3",
+      "inferred_profile": "hybrid_v7_catalog_without_company_id_columns",
+      "transaction_read_only_actual": "on",
+      "ambiguous_signal": 0,
+      "error": null
+    },
+    {
+      "scenario": "partial_v7",
+      "fixture": "03-partial-v7.sql",
+      "status": "ok",
+      "duration_ms": 18346,
+      "audit_version": "2026-12-18.3",
+      "inferred_profile": "v7_tenant_wired",
+      "transaction_read_only_actual": "on",
+      "ambiguous_signal": 0,
+      "error": null
+    },
+    {
+      "scenario": "full_v7",
+      "fixture": "04-full-v7.sql",
+      "status": "ok",
+      "duration_ms": 15656,
+      "audit_version": "2026-12-18.3",
+      "inferred_profile": "v7_tenant_wired",
+      "transaction_read_only_actual": "on",
+      "ambiguous_signal": 0,
+      "error": null
+    },
+    {
+      "scenario": "edge_ambiguous",
+      "fixture": "05-edge-ambiguous.sql",
+      "status": "ok",
+      "duration_ms": 11709,
+      "audit_version": "2026-12-18.3",
+      "inferred_profile": "hybrid_v7_catalog_without_company_id_columns",
+      "transaction_read_only_actual": "on",
+      "ambiguous_signal": 1,
+      "error": null
+    }
+  ]
+}

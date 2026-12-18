@@ -36,9 +36,11 @@ console.log(ver.error ? ver.error.message : ver.data)
 
 console.log('--- tables ---')
 for (const t of tables) {
-  const { error } = await db.from(t).select('*', { count: 'exact', head: true })
+  const { error } = await db.from(t).select('*').limit(1)
   let status = 'ok'
-  if (error) status = error.message.includes('Could not find') ? 'MISSING' : `err:${error.message.slice(0, 60)}`
+  if (error) {
+    status = error.code === 'PGRST205' || error.message.includes('Could not find') ? 'MISSING' : `err:${error.message.slice(0, 60)}`
+  }
   console.log(t, status)
 }
 

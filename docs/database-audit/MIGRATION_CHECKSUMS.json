@@ -1,0 +1,14 @@
+{
+  "generated_at": "2026-12-18T07:14:45.229Z",
+  "files": {
+    "docs/schema/v1.sql": "a3477282afb4e9b924adf9bfb8905ed6067d68b14ffa14aa6d3aff5194eea08b",
+    "docs/schema/compat-legacy-db.sql": "706812d04be0e114ab3ef8a048fa149fba62112533e9ecae6d3ab27bcd99f505",
+    "migrations/v4-track-record-expenses.sql": "11d9a84955462f569b8eaabe6dd16b1fdb2283401c64e1a70543dd450450a848",
+    "migrations/v5-expense-payment-proofs.sql": "1b0bc372f3625ca54acfe5d7aeeae4376f83dffaa26bbb39ed1c68c9d631b135",
+    "migrations/v6-employee-archive.sql": "91c7480ace546514eb51c3104e190a9ee601ed2631d6c60f8caabc42f07e356b",
+    "migrations/v7-companies-tenant-foundation.sql": "70d9c3ea25e1605464b614593ca0801ef6b3cee812ec219830b95fea8a2d745d",
+    "migrations/v7b-tenant-hardening.sql": "b947f4088210f7577ece8dfe6b51ff89b49106639c7470d4523145446a915912",
+    "migrations/v7-storage-security.sql": "0c94606768f7ada86b36024c8dc369e6dd9573f220bd46b29f4be9da4e4787f4",
+    "../migrations/v8-app-releases-storage.sql": "7a88813a922d9a94728317a170b9d9ace206fbbdac7572b6ad1a76b7c1f1c2d5"
+  }
+}

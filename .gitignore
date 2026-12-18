@@ -6,3 +6,22 @@ dist
 *.log
 .DS_Store
 *.tsbuildinfo
+
+# Local Postgres staging (P0 / audit scenario tests)
+**/.pgdata/
+.pgdata/
+
+# Database backups and dumps (never commit)
+*.dump
+*.backup
+*.sql.gz
+attivro-backups/
+**/attivro-backups/
+
+# Ephemeral test output
+docs/database-audit/sql/tests/**/*.log
+docs/database-audit/sql/tests/postmaster.pid
+
+# Operator exports (may contain production snapshots)
+**/Supabase_Snippet*.csv
+**/attivro_audit*.json
