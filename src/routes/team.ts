@@ -252,6 +252,13 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
       })
     }
 
+    // Warehouse assignment always needs a company id under P1-C07 — fail before creating Auth.
+    if (body.warehouse_id && !companyId) {
+      return reply.code(400).send({
+        error: 'This site is not linked to a company yet. Open Company & sites, confirm the site belongs to your company, then try again.',
+      })
+    }
+
     const { data: created, error: authErr } = await db.auth.admin.createUser({
       email,
       password: body.password,
