@@ -2,6 +2,7 @@ import type { FastifyPluginAsync } from 'fastify'
 import { z } from 'zod'
 import { env } from '../config.js'
 import { getDb } from '../db/supabase.js'
+import { mapProfileRoleToCompany } from '../lib/company-roles.js'
 import {
   userIdsSharingCompanies,
   userIdsSharingWarehouses,
@@ -13,6 +14,68 @@ function isMissingRelation(message: string) {
 }
 
 const COMPANY_ROLES = ['admin', 'manager', 'viewer'] as const
+
+type DbClient = ReturnType<typeof getDb>
+
+/** Map API profile role → company_members.role (never escalate to company owner). */
+function companyMemberRoleFromProfile(profileRole: string): string {
+  const mapped = mapProfileRoleToCompany(profileRole, false)
+  return mapped === 'owner' ? 'admin' : mapped
+}
+
+async function cleanupCreatedUser(db: DbClient, userId: string) {
+  await db.from('warehouse_members').delete().eq('user_id', userId).catch(() => undefined)
+  await db.from('company_members').delete().eq('user_id', userId).catch(() => undefined)
+  await db.from('user_profiles').delete().eq('id', userId).catch(() => undefined)
+  await db.auth.admin.deleteUser(userId).catch(() => undefined)
+}
+
+/**
+ * P1-C07: warehouse_members require an active company_members row for the warehouse company.
+ * Establish company membership before warehouse assignment.
+ */
+async function ensureActiveCompanyMembership(
+  db: DbClient,
+  opts: { userId: string; companyId: string; role: string },
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const role = companyMemberRoleFromProfile(opts.role)
+  const { error } = await db.from('company_members').upsert({
+    company_id: opts.companyId,
+    user_id: opts.userId,
+    role,
+    is_active: true,
+  }, { onConflict: 'company_id,user_id' })
+
+  if (error) {
+    if (isMissingRelation(error.message)) {
+      return {
+        ok: false,
+        error: 'company_members missing. Run tenant foundation migrations in Supabase.',
+      }
+    }
+    return { ok: false, error: error.message }
+  }
+  return { ok: true }
+}
+
+async function resolveWarehouseCompanyId(
+  db: DbClient,
+  warehouseId: string,
+): Promise<{ companyId: string | null; error?: string }> {
+  const { data, error } = await db
+    .from('warehouses')
+    .select('id, company_id')
+    .eq('id', warehouseId)
+    .maybeSingle()
+  if (error) {
+    if (/column .*company_id/i.test(error.message)) {
+      return { companyId: null }
+    }
+    return { companyId: null, error: error.message }
+  }
+  if (!data) return { companyId: null, error: 'Warehouse not found' }
+  return { companyId: (data.company_id as string | null) ?? null }
+}
 
 export const teamRoutes: FastifyPluginAsync = async (app) => {
   app.get('/api/admin/team', {
@@ -137,7 +200,7 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
     return { members, setupRequired: false }
   })
 
-  /** Create admin/manager login (Supabase Auth + user_profiles + optional warehouse). */
+  /** Create admin/manager login (Supabase Auth + profile + company membership + optional warehouse). */
   app.post('/api/admin/team/users', {
     preHandler: [app.authenticateAdmin, app.requirePermission('users:manage')],
   }, async (req, reply) => {
@@ -155,10 +218,46 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
     }
 
     const body = parsed.data
+    const admin = req.admin!
     if (body.warehouse_id && !assertWarehouseAccess(req, reply, body.warehouse_id)) return
 
     const db = getDb()
     const email = body.email.trim().toLowerCase()
+
+    // Resolve company scope for P1-C07 (membership before warehouse assignment)
+    let companyId = admin.company_id ?? null
+    if (body.warehouse_id) {
+      const whCo = await resolveWarehouseCompanyId(db, body.warehouse_id)
+      if (whCo.error === 'Warehouse not found') {
+        return reply.code(404).send({ error: 'Warehouse not found' })
+      }
+      if (whCo.error) {
+        return reply.code(500).send({ error: whCo.error })
+      }
+      if (whCo.companyId) {
+        if (
+          companyId
+          && !canAccessAllWarehouses(admin)
+          && whCo.companyId !== companyId
+        ) {
+          return reply.code(403).send({ error: 'Forbidden — warehouse belongs to another company' })
+        }
+        companyId = whCo.companyId
+      }
+    }
+
+    if (!companyId && (env.TENANT_MODE || admin.company_ids.length > 0)) {
+      return reply.code(400).send({
+        error: 'No active company on this session. Select a company workspace and try again.',
+      })
+    }
+
+    // Warehouse assignment always needs a company id under P1-C07 — fail before creating Auth.
+    if (body.warehouse_id && !companyId) {
+      return reply.code(400).send({
+        error: 'This site is not linked to a company yet. Open Company & sites, confirm the site belongs to your company, then try again.',
+      })
+    }
 
     const { data: created, error: authErr } = await db.auth.admin.createUser({
       email,
@@ -195,7 +294,7 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
     }
 
     if (profileErr) {
-      await db.auth.admin.deleteUser(userId).catch(() => undefined)
+      await cleanupCreatedUser(db, userId)
       if (isMissingRelation(profileErr.message)) {
         return reply.code(400).send({
           error: 'user_profiles missing. Run docs/schema/compat-legacy-db.sql in Supabase.',
@@ -203,6 +302,18 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
         })
       }
       return reply.code(500).send({ error: profileErr.message })
+    }
+
+    if (companyId) {
+      const companyOk = await ensureActiveCompanyMembership(db, {
+        userId,
+        companyId,
+        role: body.role,
+      })
+      if (!companyOk.ok) {
+        await cleanupCreatedUser(db, userId)
+        return reply.code(500).send({ error: companyOk.error })
+      }
     }
 
     if (body.warehouse_id) {
@@ -213,8 +324,12 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
         role: whRole,
       }, { onConflict: 'warehouse_id,user_id' })
       if (memErr) {
-        await db.auth.admin.deleteUser(userId).catch(() => undefined)
-        await db.from('user_profiles').delete().eq('id', userId)
+        await cleanupCreatedUser(db, userId)
+        if (/P1-C07/i.test(memErr.message)) {
+          return reply.code(400).send({
+            error: 'Could not assign the site — company membership is required first. Retry after confirming your company workspace.',
+          })
+        }
         return reply.code(500).send({ error: memErr.message })
       }
     }
@@ -297,6 +412,14 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
       if (error) return reply.code(500).send({ error: error.message })
     }
 
+    if (body.role && admin.company_id) {
+      await ensureActiveCompanyMembership(db, {
+        userId: id,
+        companyId: admin.company_id,
+        role: body.role,
+      })
+    }
+
     return { success: true }
   })
 
@@ -334,6 +457,9 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
     }
 
     await db.from('warehouse_members').delete().eq('user_id', id)
+    if (admin.company_id) {
+      await db.from('company_members').delete().eq('user_id', id).eq('company_id', admin.company_id)
+    }
     await db.from('user_profiles').delete().eq('id', id)
     const { error } = await db.auth.admin.deleteUser(id)
     if (error) {
@@ -358,15 +484,56 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
     }
     if (!assertWarehouseAccess(req, reply, parsed.data.warehouse_id)) return
 
-    const { error } = await getDb()
+    const db = getDb()
+    const admin = req.admin!
+    const { user_id, warehouse_id, role } = parsed.data
+
+    const whCo = await resolveWarehouseCompanyId(db, warehouse_id)
+    if (whCo.error === 'Warehouse not found') {
+      return reply.code(404).send({ error: 'Warehouse not found' })
+    }
+    if (whCo.error) return reply.code(500).send({ error: whCo.error })
+
+    const companyId = whCo.companyId ?? admin.company_id
+    if (companyId) {
+      if (
+        admin.company_id
+        && !canAccessAllWarehouses(admin)
+        && companyId !== admin.company_id
+      ) {
+        return reply.code(403).send({ error: 'Forbidden — warehouse belongs to another company' })
+      }
+
+      const { data: profile } = await db
+        .from('user_profiles')
+        .select('id, role')
+        .eq('id', user_id)
+        .maybeSingle()
+      const profileRole = (profile?.role as string | undefined) ?? role
+      const companyOk = await ensureActiveCompanyMembership(db, {
+        userId: user_id,
+        companyId,
+        role: profileRole,
+      })
+      if (!companyOk.ok) {
+        return reply.code(400).send({ error: companyOk.error })
+      }
+    }
+
+    const { error } = await db
       .from('warehouse_members')
-      .upsert(parsed.data, { onConflict: 'warehouse_id,user_id' })
+      .upsert({ user_id, warehouse_id, role }, { onConflict: 'warehouse_id,user_id' })
 
     if (error) {
       if (isMissingRelation(error.message)) {
         return reply.code(400).send({
           error: 'Run docs/schema/compat-legacy-db.sql in Supabase first.',
           setupRequired: true,
+        })
+      }
+      if (/P1-C07/i.test(error.message)) {
+        return reply.code(400).send({
+          error: 'Could not assign the site — the user needs active company membership first.',
         })
       }
       return reply.code(500).send({ error: error.message })
@@ -425,6 +592,15 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
     }
 
     if (error) return reply.code(500).send({ error: error.message })
+
+    if (admin.company_id) {
+      await ensureActiveCompanyMembership(getDb(), {
+        userId: parsed.data.user_id,
+        companyId: admin.company_id,
+        role: parsed.data.role,
+      })
+    }
+
     return { success: true }
   })
 
