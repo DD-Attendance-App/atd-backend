@@ -61,4 +61,17 @@ describe('P0 security source contracts', () => {
     expect(src).toContain('userIdsSharingCompanies')
     expect(src).toContain('useCompany')
   })
+
+  it('team user create establishes company_members before warehouse_members (P1-C07)', () => {
+    const src = read('routes/team.ts')
+    expect(src).toContain('ensureActiveCompanyMembership')
+    const createIdx = src.indexOf("app.post('/api/admin/team/users'")
+    expect(createIdx).toBeGreaterThan(-1)
+    const createSlice = src.slice(createIdx, createIdx + 4500)
+    const companyBefore = createSlice.indexOf('ensureActiveCompanyMembership')
+    const whAfter = createSlice.indexOf("from('warehouse_members').upsert")
+    expect(companyBefore).toBeGreaterThan(-1)
+    expect(whAfter).toBeGreaterThan(companyBefore)
+    expect(createSlice).toContain('cleanupCreatedUser')
+  })
 })
