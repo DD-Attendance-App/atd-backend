@@ -24,10 +24,14 @@ function companyMemberRoleFromProfile(profileRole: string): string {
 }
 
 async function cleanupCreatedUser(db: DbClient, userId: string) {
-  await db.from('warehouse_members').delete().eq('user_id', userId).catch(() => undefined)
-  await db.from('company_members').delete().eq('user_id', userId).catch(() => undefined)
-  await db.from('user_profiles').delete().eq('id', userId).catch(() => undefined)
-  await db.auth.admin.deleteUser(userId).catch(() => undefined)
+  try {
+    await db.from('warehouse_members').delete().eq('user_id', userId)
+    await db.from('company_members').delete().eq('user_id', userId)
+    await db.from('user_profiles').delete().eq('id', userId)
+    await db.auth.admin.deleteUser(userId)
+  } catch {
+    /* best-effort rollback after partial create */
+  }
 }
 
 /**
