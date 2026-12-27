@@ -7,7 +7,6 @@ export type AdminTokenPayload = JWTPayload & {
   role?: string
 }
 
-
 let jwks: ReturnType<typeof createRemoteJWKSet> | null = null
 
 function getJwks() {
