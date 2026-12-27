@@ -1,23 +1,18 @@
 import { getDb } from '../db/supabase.js'
 import { calculateSalary, type SalaryCalculation } from '../lib/salary-calculator.js'
 
-export async function computeEmployeeSalary(opts: {
+type SalaryOptions = {
   employeeId: string
   month: number
   year: number
   additionalWork?: number
   otherDeductions?: number
   paidAmount?: number
-}): Promise<SalaryCalculation> {
+}
+
+async function readSalaryInputs(opts: SalaryOptions) {
   const db = getDb()
-  const [
-    { data: employee, error: e1 },
-    { data: attendance, error: e2 },
-    { data: advances, error: e3 },
-    { data: settings, error: e4 },
-    { data: overrides, error: e5 },
-    { data: saved },
-  ] = await Promise.all([
+  return Promise.all([
     db.from('employees').select('id, emp_code, name, monthly_salary').eq('id', opts.employeeId).single(),
     db.from('attendance_records').select('status')
       .eq('employee_id', opts.employeeId).eq('month', opts.month).eq('year', opts.year),
@@ -29,12 +24,22 @@ export async function computeEmployeeSalary(opts: {
     db.from('monthly_salary').select('extra_work_amount, other_deductions, paid_amount')
       .eq('employee_id', opts.employeeId).eq('month', opts.month).eq('year', opts.year).maybeSingle(),
   ])
+}
 
-  if (e1 || !employee) throw new Error(e1?.message ?? 'Employee not found')
-  if (e2) throw new Error(e2.message)
-  if (e3) throw new Error(e3.message)
-  if (e4) throw new Error(e4.message)
-  if (e5) throw new Error(e5.message)
+export async function computeEmployeeSalary(opts: SalaryOptions): Promise<SalaryCalculation> {
+  const inputs = await readSalaryInputs(opts).catch(() => null)
+  if (!inputs || inputs.some(result => result.error)) {
+    throw new Error('Unable to load salary data. Please retry.')
+  }
+  const [
+    { data: employee },
+    { data: attendance },
+    { data: advances },
+    { data: settings },
+    { data: overrides },
+    { data: saved },
+  ] = inputs
+  if (!employee) throw new Error('Employee not found')
 
   const advanceTotal = (advances ?? []).reduce((s, a) => s + Number(a.amount), 0)
 

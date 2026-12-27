@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify'
 import ExcelJS from 'exceljs'
 import { getDb } from '../db/supabase.js'
+import type { SalaryCalculation } from '../lib/salary-calculator.js'
 import { computeEmployeeSalary } from '../services/salary.js'
 import {
   addSheetHeader,
@@ -84,13 +85,18 @@ export const reportRoutes: FastifyPluginAsync = async (app) => {
     const scope = resolveWarehouseFilter(req.admin!, q.warehouse_id, reply)
     if (!scope.ok) return
 
+    const reportFailure = () => reply.code(500).send({ error: 'Unable to prepare the report. Please retry.' })
     const db = getDb()
     const monthLabel = `${MONTH_NAMES[month]} ${year}`
     const daysInMonth = new Date(year, month, 0).getDate()
 
     let warehouseTitle = 'All warehouses'
     if (scope.filterIds?.length === 1) {
-      const { data: wh } = await db.from('warehouses').select('id, code, name').eq('id', scope.filterIds[0]).maybeSingle()
+      const warehouse = await Promise.resolve(
+        db.from('warehouses').select('id, code, name').eq('id', scope.filterIds[0]).maybeSingle(),
+      ).catch(() => null)
+      if (!warehouse || warehouse.error) return reportFailure()
+      const wh = warehouse.data
       if (wh) warehouseTitle = `${wh.name} (${wh.code})`
     } else if (scope.filterIds && scope.filterIds.length > 1) {
       warehouseTitle = `${scope.filterIds.length} warehouses`
@@ -110,6 +116,15 @@ export const reportRoutes: FastifyPluginAsync = async (app) => {
     if (scope.filterIds?.length === 1) empQuery = empQuery.eq('warehouse_id', scope.filterIds[0])
     else if (scope.filterIds && scope.filterIds.length > 1) empQuery = empQuery.in('warehouse_id', scope.filterIds)
 
+    const inputs = await Promise.all([
+      empQuery,
+      db.from('attendance_records').select('employee_id, date, status').eq('month', month).eq('year', year),
+      db.from('advance_payments').select('*').eq('deduct_month', month).eq('deduct_year', year),
+      db.from('advance_payments').select('*').order('date', { ascending: false }),
+      db.from('employee_bank_details').select('*'),
+      db.from('attendance_settings').select('code, label, calc_type, fixed_amount, multiplier, is_active').order('sort_order'),
+    ]).catch(() => null)
+    if (!inputs) return reportFailure()
     const [
       { data: employees, error: e1 },
       { data: attendance, error: e2 },
@@ -117,25 +132,11 @@ export const reportRoutes: FastifyPluginAsync = async (app) => {
       { data: allAdvances, error: e4 },
       { data: banks, error: e5 },
       { data: settings, error: e6 },
-    ] = await Promise.all([
-      empQuery,
-      db.from('attendance_records').select('employee_id, date, status').eq('month', month).eq('year', year),
-      db.from('advance_payments').select('*').eq('deduct_month', month).eq('deduct_year', year),
-      db.from('advance_payments').select('*').order('date', { ascending: false }),
-      db.from('employee_bank_details').select('*'),
-      db.from('attendance_settings').select('code, label, calc_type, fixed_amount, multiplier, is_active').order('sort_order'),
-    ])
+    ] = inputs
+    if (e1 || e2 || e3 || e4 || e6 || !employees) return reportFailure()
+    if (e5 && !/does not exist|relation|schema cache/i.test(e5.message)) return reportFailure()
 
-    if (e1) return reply.code(500).send({ error: e1.message })
-    if (e2) return reply.code(500).send({ error: e2.message })
-    if (e3) return reply.code(500).send({ error: e3.message })
-    if (e4) return reply.code(500).send({ error: e4.message })
-    if (e5 && !/does not exist|relation|schema cache/i.test(e5.message)) {
-      return reply.code(500).send({ error: e5.message })
-    }
-    if (e6) return reply.code(500).send({ error: e6.message })
-
-    const emps = (employees ?? []) as Emp[]
+    const emps = employees as Emp[]
     const att = (attendance ?? []) as AttRow[]
     const advMonth = (monthAdvances ?? []) as AdvRow[]
     const advAll = (allAdvances ?? []) as AdvRow[]
@@ -144,25 +145,37 @@ export const reportRoutes: FastifyPluginAsync = async (app) => {
     const empById = new Map(emps.map(e => [e.id, e]))
     const empIds = new Set(emps.map(e => e.id))
 
-    const salaryByEmp = new Map<string, Awaited<ReturnType<typeof computeEmployeeSalary>>>()
-    if (type === 'salary' || type === 'attendance' || type === 'full' || type === 'amounts') {
-      for (const emp of emps) {
-        try {
-          salaryByEmp.set(emp.id, await computeEmployeeSalary({ employeeId: emp.id, month, year }))
-        } catch { /* skip */ }
-      }
-    }
-
-    const wb = new ExcelJS.Workbook()
-    wb.creator = 'DDW Attendance'
-    wb.created = new Date()
-
     const needAttendance = type === 'attendance' || type === 'full'
     const needSalary = type === 'salary' || type === 'attendance' || type === 'full'
     const needAdvances = type === 'advances' || type === 'attendance' || type === 'full'
     const needBank = type === 'attendance' || type === 'full' || type === 'bank'
     const needAmounts = type === 'amounts' || type === 'full'
     const needSettings = type === 'settings' || type === 'full'
+
+    // Pair each selected employee with a complete result before creating any sheets.
+    const payroll: { emp: Emp; salary: SalaryCalculation }[] = []
+    if (needSalary || needAmounts) {
+      try {
+        for (const emp of emps) {
+          const salary = await computeEmployeeSalary({ employeeId: emp.id, month, year })
+          if (!salary || salary.employee?.id !== emp.id || !Number.isFinite(salary.perDay)) {
+            return reportFailure()
+          }
+          if (needSalary && ![
+            salary.presentDays, salary.absentDays, salary.halfDays, salary.extraDays,
+            salary.otAmount, salary.additionalWork, salary.advanceTotal, salary.otherDeductions,
+            salary.grossEarning, salary.payableAmount, salary.paidAmount, salary.balanceAmount,
+          ].every(Number.isFinite)) return reportFailure()
+          payroll.push({ emp, salary })
+        }
+      } catch {
+        return reportFailure()
+      }
+    }
+
+    const wb = new ExcelJS.Workbook()
+    wb.creator = 'DDW Attendance'
+    wb.created = new Date()
 
     if (needAttendance) {
       const ws = wb.addWorksheet('Attendance', {
@@ -182,27 +195,20 @@ export const reportRoutes: FastifyPluginAsync = async (app) => {
       styleHeaderRow(headerRow)
 
       const dataStart = headerRow.number + 1
-      emps.forEach((emp, i) => {
-        const s = salaryByEmp.get(emp.id)
+      payroll.forEach(({ emp, salary: s }, i) => {
         const bank = bankByEmp.get(emp.id)
         const days: string[] = []
-        let P = 0, A = 0, H = 0, Ex = 0
         for (let d = 1; d <= daysInMonth; d++) {
           const ds = `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`
           const rec = att.find(a => a.employee_id === emp.id && a.date === ds)
-          const st = rec?.status ?? ''
-          days.push(st)
-          if (st === 'P' || st === 'OT') P++
-          else if (st === '2P' || st === '2OT' || st === '3OT') { P++; Ex++ }
-          else if (st === 'A' || st === 'L') A++
-          else if (st === 'H') H++
+          days.push(rec?.status ?? '')
         }
         const row = ws.addRow([
           i + 1, warehouseNameOf(emp), emp.emp_code, emp.name, Number(emp.monthly_salary) || 0,
           ...days,
-          s?.presentDays ?? P, s?.absentDays ?? A, s?.halfDays ?? H, s?.extraDays ?? Ex,
-          round2(s?.otAmount ?? 0), round2(s?.additionalWork ?? 0), round2(s?.advanceTotal ?? 0),
-          round2(s?.grossEarning ?? 0), round2(s?.payableAmount ?? 0), round2(s?.paidAmount ?? 0), round2(s?.balanceAmount ?? 0),
+          s.presentDays, s.absentDays, s.halfDays, s.extraDays,
+          round2(s.otAmount), round2(s.additionalWork), round2(s.advanceTotal),
+          round2(s.grossEarning), round2(s.payableAmount), round2(s.paidAmount), round2(s.balanceAmount),
           bank?.bank_name ?? '', bank?.account_name ?? '', bank?.account_number ?? '', bank?.ifsc ?? '', bank?.upi_id ?? '',
         ])
         styleDataRow(row, i % 2 === 1)
@@ -233,8 +239,7 @@ export const reportRoutes: FastifyPluginAsync = async (app) => {
       styleHeaderRow(ws.addRow(headers))
 
       const dataStart = 5
-      emps.forEach((emp, i) => {
-        const s = salaryByEmp.get(emp.id)
+      payroll.forEach(({ emp, salary: s }, i) => {
         const bank = bankByEmp.get(emp.id)
         const row = ws.addRow([
           i + 1,
@@ -244,19 +249,19 @@ export const reportRoutes: FastifyPluginAsync = async (app) => {
           emp.phone ?? '',
           emp.joining_date?.slice(0, 10) ?? '',
           Number(emp.monthly_salary) || 0,
-          round2(s?.perDay ?? 0),
-          s?.presentDays ?? 0,
-          s?.absentDays ?? 0,
-          s?.halfDays ?? 0,
-          s?.extraDays ?? 0,
-          round2(s?.otAmount ?? 0),
-          round2(s?.additionalWork ?? 0),
-          round2(s?.advanceTotal ?? 0),
-          round2(s?.otherDeductions ?? 0),
-          round2(s?.grossEarning ?? 0),
-          round2(s?.payableAmount ?? 0),
-          round2(s?.paidAmount ?? 0),
-          round2(s?.balanceAmount ?? 0),
+          round2(s.perDay),
+          s.presentDays,
+          s.absentDays,
+          s.halfDays,
+          s.extraDays,
+          round2(s.otAmount),
+          round2(s.additionalWork),
+          round2(s.advanceTotal),
+          round2(s.otherDeductions),
+          round2(s.grossEarning),
+          round2(s.payableAmount),
+          round2(s.paidAmount),
+          round2(s.balanceAmount),
           bank?.bank_name ?? '',
           bank?.account_number ?? '',
           bank?.ifsc ?? '',
@@ -363,9 +368,8 @@ export const reportRoutes: FastifyPluginAsync = async (app) => {
       addSheetHeader(ws, `DDW DAY AMOUNTS — ${monthLabel} · ${reportScope}`, `${generated} · Positive = earning · Negative = deduction`, headers.length)
       styleHeaderRow(ws.addRow(headers))
 
-      emps.forEach((emp, i) => {
-        const s = salaryByEmp.get(emp.id)
-        const perDay = s?.perDay ?? (Number(emp.monthly_salary) || 0) / 26
+      payroll.forEach(({ emp, salary: s }, i) => {
+        const perDay = s.perDay
         const dayAmts: (number | string)[] = []
         let monthTotal = 0
         for (let d = 1; d <= daysInMonth; d++) {
