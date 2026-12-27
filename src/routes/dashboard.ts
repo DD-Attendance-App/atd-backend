@@ -56,37 +56,42 @@ export const dashboardRoutes: FastifyPluginAsync = async (app) => {
     if (scope.filterIds?.length === 1) recentQ = recentQ.eq('employees.warehouse_id', scope.filterIds[0])
     else if (scope.filterIds && scope.filterIds.length > 1) recentQ = recentQ.in('employees.warehouse_id', scope.filterIds)
 
-    const salarySummariesPromise = Promise.all(
-      empIds.map((id: string) => computeEmployeeSalary({ employeeId: id, companyId, month, year })),
-    )
+    try {
+      const salarySummariesPromise = Promise.all(
+        empIds.map((id: string) => computeEmployeeSalary({ employeeId: id, companyId, month, year })),
+      )
 
-    const [
-      { count: totalEmp },
-      { data: todayAtt },
-      { count: pendingReq },
-      salarySummaries,
-      { data: recentRequests },
-    ] = await Promise.all([empCountQ, todayAttQ, pendingQ, salarySummariesPromise, recentQ])
+      const [
+        { count: totalEmp },
+        { data: todayAtt },
+        { count: pendingReq },
+        salarySummaries,
+        { data: recentRequests },
+      ] = await Promise.all([empCountQ, todayAttQ, pendingQ, salarySummariesPromise, recentQ])
 
-    const presentToday = (todayAtt ?? []).filter(r =>
-      ['P', '2P', 'OT', '2OT'].includes(r.status),
-    ).length
-    const markedToday = todayAtt?.length ?? 0
-    const notMarked = Math.max(0, (totalEmp ?? 0) - markedToday)
-    const totalBalance = aggregateSalaryTotals(salarySummaries).balance
+      const presentToday = (todayAtt ?? []).filter(r =>
+        ['P', '2P', 'OT', '2OT'].includes(r.status),
+      ).length
+      const markedToday = todayAtt?.length ?? 0
+      const notMarked = Math.max(0, (totalEmp ?? 0) - markedToday)
+      const totalBalance = aggregateSalaryTotals(salarySummaries).balance
 
-    return {
-      today: todayStr,
-      month,
-      year,
-      kpis: {
-        totalEmp: totalEmp ?? 0,
-        presentToday,
-        notMarked,
-        pendingReq: pendingReq ?? 0,
-        balanceDue: totalBalance,
-      },
-      recentRequests: recentRequests ?? [],
+      return {
+        today: todayStr,
+        month,
+        year,
+        kpis: {
+          totalEmp: totalEmp ?? 0,
+          presentToday,
+          notMarked,
+          pendingReq: pendingReq ?? 0,
+          balanceDue: totalBalance,
+        },
+        recentRequests: recentRequests ?? [],
+      }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : 'Unable to load dashboard. Please retry.'
+      return reply.code(500).send({ error: message })
     }
   })
 }

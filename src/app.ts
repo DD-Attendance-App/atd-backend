@@ -65,8 +65,10 @@ export async function buildApp() {
       : 500
     const isProd = env.NODE_ENV === 'production'
     const message = err instanceof Error ? err.message : 'Server error'
+    // Keep intentional operational messages (e.g. salary load failures); hide raw DB/SQL dumps.
+    const looksInternal = /PGRST|column .+ does not exist|relation .+ does not exist|ECONNREFUSED|permission denied for/i.test(message)
     reply.code(status).send({
-      error: isProd && status >= 500 ? 'Server error' : message,
+      error: isProd && status >= 500 && looksInternal ? 'Server error' : message,
     })
   })
 

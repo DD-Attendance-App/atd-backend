@@ -3,6 +3,8 @@ import { buildAttendanceFingerprint, type AttendanceFingerprintRow } from './att
 export type AdvanceFingerprintRow = {
   id?: string | null
   amount: number | string
+  /** Prefer created_at — advance_payments has no updated_at on production schema. */
+  created_at?: string | null
   updated_at?: string | null
 }
 
@@ -24,7 +26,7 @@ export function buildAdvanceFingerprint(rows: AdvanceFingerprintRow[]): string {
   return rows
     .slice()
     .sort((a, b) => String(a.id ?? '').localeCompare(String(b.id ?? '')))
-    .map(r => `${r.id ?? ''}:${Number(r.amount)}:${r.updated_at ?? ''}`)
+    .map(r => `${r.id ?? ''}:${Number(r.amount)}:${r.updated_at ?? r.created_at ?? ''}`)
     .join('|')
 }
 

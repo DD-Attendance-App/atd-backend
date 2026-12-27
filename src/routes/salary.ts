@@ -359,28 +359,33 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
     const { data: employees, error } = await empQuery
     if (error) return reply.code(500).send({ error: error.message })
 
-    const summaries = []
-    for (const emp of employees ?? []) {
-      const salary = await computeEmployeeSalary({ employeeId: emp.id, companyId, month, year })
-      const wh = emp.warehouses
-      const warehouse = Array.isArray(wh) ? wh[0] : wh
-      summaries.push({
-        ...salary,
-        employee: {
-          ...salary.employee,
-          warehouse_id: emp.warehouse_id ?? null,
-          warehouse: warehouse ?? null,
-        },
-      })
-    }
+    try {
+      const summaries = []
+      for (const emp of employees ?? []) {
+        const salary = await computeEmployeeSalary({ employeeId: emp.id, companyId, month, year })
+        const wh = emp.warehouses
+        const warehouse = Array.isArray(wh) ? wh[0] : wh
+        summaries.push({
+          ...salary,
+          employee: {
+            ...salary.employee,
+            warehouse_id: emp.warehouse_id ?? null,
+            warehouse: warehouse ?? null,
+          },
+        })
+      }
 
-    const totals = aggregateSalaryTotals(summaries)
+      const totals = aggregateSalaryTotals(summaries)
 
-    return {
-      month,
-      year,
-      summaries,
-      totals,
+      return {
+        month,
+        year,
+        summaries,
+        totals,
+      }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : 'Unable to load salary data. Please retry.'
+      return reply.code(500).send({ error: message })
     }
   })
 

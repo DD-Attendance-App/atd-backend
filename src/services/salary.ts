@@ -39,7 +39,9 @@ async function readSalaryInputs(opts: SalaryOptions) {
   const inputs = await Promise.all([
     db.from('attendance_records').select('date, status, updated_at').eq('company_id', companyId)
       .eq('employee_id', opts.employeeId).eq('month', opts.month).eq('year', opts.year),
-    db.from('advance_payments').select('id, amount, updated_at').eq('company_id', companyId)
+    // Hosted advance_payments has created_at only (no updated_at). Selecting a missing
+    // column makes PostgREST fail the whole salary/dashboard load path.
+    db.from('advance_payments').select('id, amount, created_at').eq('company_id', companyId)
       .eq('employee_id', opts.employeeId).eq('deduct_month', opts.month).eq('deduct_year', opts.year),
     db.from('attendance_settings').select('company_id, code, calc_type, fixed_amount, multiplier')
       .eq('company_id', companyId).eq('is_active', true),
