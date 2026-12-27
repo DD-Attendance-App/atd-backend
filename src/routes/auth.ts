@@ -8,7 +8,6 @@ import { signEmpToken, verifyEmpToken } from '../lib/emp-jwt.js'
 import { permissionsFor } from '../lib/permissions.js'
 import { ensureAdminUserProfile } from '../lib/bootstrap-profile.js'
 import { hashPin, isPinHashed, isValidPinFormat, verifyPin } from '../lib/pin.js'
-import { localQaAuthRoutes } from './local-qa-auth.js'
 
 const loginSchema = z.object({
   emp_code: z.string().min(1).max(32),
@@ -26,8 +25,6 @@ function bearer(req: { headers: { authorization?: string } }): string | null {
 }
 
 export const authRoutes: FastifyPluginAsync = async (app) => {
-  await app.register(localQaAuthRoutes)
-
   app.get('/api/auth/capabilities', async () => ({
     registration: !env.BLOCK_SIGNUP_UI,
     publicRegistration: env.PUBLIC_REGISTRATION,

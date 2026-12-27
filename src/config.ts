@@ -44,11 +44,6 @@ const envSchema = z.object({
     .string()
     .default('false')
     .transform(v => /^(1|true|yes)$/i.test(v.trim())),
-  /** Isolated local QA stack (PostgREST + PG). Never enable on production hosts. */
-  LOCAL_QA: z
-    .string()
-    .default('false')
-    .transform(v => /^(1|true|yes)$/i.test(v.trim())),
 })
 
 const parsed = envSchema.safeParse(process.env)
@@ -68,10 +63,6 @@ if (
 
 if (env.NODE_ENV === 'production' && env.DEV_REGISTRATION) {
   throw new Error('DEV_REGISTRATION cannot be enabled in production')
-}
-
-if (env.NODE_ENV === 'production' && env.LOCAL_QA) {
-  throw new Error('LOCAL_QA cannot be enabled in production')
 }
 
 export function assertDbConfigured(): void {

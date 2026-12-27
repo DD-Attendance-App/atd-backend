@@ -1,4 +1,8 @@
--- Local QA: atomic employee base salary + monthly_salary upsert (single transaction).
+-- v8: Atomic employee base salary + monthly_salary upsert (single transaction).
+-- Requires v7c (salary_working_days on companies) for per-day rate when base salary changes.
+
+BEGIN;
+
 CREATE OR REPLACE FUNCTION public.upsert_payroll_month_v1(
   p_company_id uuid,
   p_employee_id uuid,
@@ -95,3 +99,9 @@ $$;
 
 REVOKE ALL ON FUNCTION public.upsert_payroll_month_v1(uuid,uuid,int,int,numeric,numeric,numeric,boolean,jsonb,numeric) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.upsert_payroll_month_v1(uuid,uuid,int,int,numeric,numeric,numeric,boolean,jsonb,numeric) TO service_role;
+
+INSERT INTO atd_schema_version (version, notes)
+VALUES ('v8-payroll-atomic-upsert', 'upsert_payroll_month_v1 RPC for atomic payroll save')
+ON CONFLICT (version) DO NOTHING;
+
+COMMIT;

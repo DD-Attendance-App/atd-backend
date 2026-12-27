@@ -89,6 +89,24 @@ function from(table: string) {
   return query
 }
 
+const rpc = vi.fn(async (name: string, args: Record<string, unknown>) => {
+  if (name !== 'upsert_payroll_month_v1') {
+    return { data: null, error: { message: `unknown rpc ${name}`, code: 'PGRST202' } }
+  }
+  const row = (args.p_row ?? {}) as Record<string, unknown>
+  writes.push({
+    table: 'monthly_salary',
+    row: {
+      employee_id: args.p_employee_id,
+      company_id: args.p_company_id,
+      month: args.p_month,
+      year: args.p_year,
+      payable_amount: row.payable_amount,
+    },
+  })
+  return { data: row, error: null }
+})
+
 const app = Fastify()
 app.decorate('authenticateAdmin', async req => {
   req.admin = {
@@ -137,7 +155,8 @@ beforeEach(() => {
     employee_period_bonuses: [], attendance_requests: [],
     monthly_salary: [], advance_payments: [], employee_type_overrides: [], employee_bank_details: [],
   }
-  vi.mocked(getDb).mockReturnValue({ from } as unknown as ReturnType<typeof getDb>)
+  rpc.mockClear()
+  vi.mocked(getDb).mockReturnValue({ from, rpc } as unknown as ReturnType<typeof getDb>)
 })
 
 function salary(employeeId: string, companyId?: string | null) {

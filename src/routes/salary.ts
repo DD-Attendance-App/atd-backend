@@ -75,24 +75,35 @@ async function writePayrollMonthAtomic(opts: {
   const row = salaryToDbRow(opts.writeSalary, { is_finalized: opts.is_finalized })
   const pRow = payrollRpcRowPayload(row)
 
-  const { error } = await getDb().rpc('upsert_payroll_month_v1', {
-    p_company_id: opts.companyId,
-    p_employee_id: opts.empId,
-    p_month: opts.month,
-    p_year: opts.year,
-    p_extra_work: opts.extra_work_amount,
-    p_other_deductions: opts.other_deductions,
-    p_paid_amount: opts.paid_amount,
-    p_is_finalized: opts.is_finalized,
-    p_row: pRow,
-    p_employee_monthly_salary: opts.applyEmployeeSalaryPatch ? opts.employee_monthly_salary : null,
-  })
+  const db = getDb()
+  if (typeof db.rpc !== 'function') {
+    return { ok: false, missing: true }
+  }
+
+  let error: { message?: string; code?: string } | null = null
+  try {
+    const result = await db.rpc('upsert_payroll_month_v1', {
+      p_company_id: opts.companyId,
+      p_employee_id: opts.empId,
+      p_month: opts.month,
+      p_year: opts.year,
+      p_extra_work: opts.extra_work_amount,
+      p_other_deductions: opts.other_deductions,
+      p_paid_amount: opts.paid_amount,
+      p_is_finalized: opts.is_finalized,
+      p_row: pRow,
+      p_employee_monthly_salary: opts.applyEmployeeSalaryPatch ? opts.employee_monthly_salary : null,
+    })
+    error = result.error
+  } catch {
+    return { ok: false, missing: true }
+  }
 
   if (!error) return { ok: true }
   if (isMissingPayrollRpc(error)) return { ok: false, missing: true }
   const mapped = payrollWriteHttpError(error)
   if (mapped) return { ok: false, status: mapped.status, body: mapped.body }
-  return { ok: false, status: 500, body: { error: error.message } }
+  return { ok: false, status: 500, body: { error: error.message ?? 'Payroll RPC failed' } }
 }
 
 async function upsertPayroll(opts: {
@@ -227,17 +238,20 @@ async function upsertPayroll(opts: {
     return { ok: true, salary: saved }
   }
 
-  if ('missing' in atomic && atomic.missing) {
-    if (env.LOCAL_QA) {
-      return {
-        ok: false,
-        status: 503,
-        body: { error: 'Atomic payroll RPC upsert_payroll_month_v1 is required in LOCAL_QA but is missing.' },
-      }
-    }
-  } else {
+  if (!('missing' in atomic && atomic.missing)) {
     const err = atomic as { ok: false; status: number; body: Record<string, unknown> }
     return { ok: false, status: err.status, body: err.body }
+  }
+
+  if (env.TENANT_MODE) {
+    return {
+      ok: false,
+      status: 503,
+      body: {
+        error: 'Payroll save is unavailable until migration v8-payroll-atomic-upsert (upsert_payroll_month_v1) is applied.',
+        reason: 'payroll_rpc_missing',
+      },
+    }
   }
 
   if (needsSalaryPatch) {
