@@ -2,6 +2,8 @@ import type { FastifyPluginAsync } from 'fastify'
 import { z } from 'zod'
 import { getDb } from '../db/supabase.js'
 import { applyAdminCompanyEq, assertEmployeeWarehouseAccess } from '../lib/warehouse-scope.js'
+import { payrollWriteHttpError } from '../lib/payroll-conflict.js'
+import { loadPayrollMonthRow } from '../services/payroll-guard.js'
 
 export const advanceRoutes: FastifyPluginAsync = async (app) => {
   app.addHook('preHandler', app.authenticateAdmin)
@@ -57,17 +59,34 @@ export const advanceRoutes: FastifyPluginAsync = async (app) => {
 
     const access = await assertEmployeeWarehouseAccess(req, reply, parsed.data.employee_id)
     if (!access.ok) return
+    const companyId = req.admin!.company_id
+    if (!companyId || access.company_id !== companyId) return reply.code(403).send({ error: 'Company access required' })
+
+    const locked = await loadPayrollMonthRow(
+      companyId,
+      parsed.data.employee_id,
+      parsed.data.deduct_month,
+      parsed.data.deduct_year,
+    )
+    if (locked?.is_finalized) {
+      return reply.code(409).send({ error: 'Finalized payroll cannot be changed. Reopen the month first.' })
+    }
 
     const { data, error } = await getDb()
       .from('advance_payments')
       .insert({
         ...parsed.data,
+        company_id: companyId,
         date: parsed.data.date ?? new Date().toISOString().slice(0, 10),
       })
       .select('*')
       .single()
 
-    if (error) return reply.code(400).send({ error: error.message })
+    if (error) {
+      const mapped = payrollWriteHttpError(error)
+      if (mapped) return reply.code(mapped.status).send(mapped.body)
+      return reply.code(400).send({ error: error.message })
+    }
     return { advance: data }
   })
 
@@ -77,15 +96,34 @@ export const advanceRoutes: FastifyPluginAsync = async (app) => {
     const { id } = req.params as { id: string }
     const { data: adv } = await getDb()
       .from('advance_payments')
-      .select('id, employee_id')
+      .select('id, employee_id, deduct_month, deduct_year, company_id')
       .eq('id', id)
       .maybeSingle()
     if (!adv) return reply.code(404).send({ error: 'Not found' })
     const access = await assertEmployeeWarehouseAccess(req, reply, adv.employee_id)
     if (!access.ok) return
+    const companyId = req.admin!.company_id
+    if (companyId && adv.company_id && adv.company_id !== companyId) {
+      return reply.code(403).send({ error: 'Company access required' })
+    }
+    if (adv.deduct_month && adv.deduct_year && companyId) {
+      const locked = await loadPayrollMonthRow(
+        companyId,
+        adv.employee_id,
+        Number(adv.deduct_month),
+        Number(adv.deduct_year),
+      )
+      if (locked?.is_finalized) {
+        return reply.code(409).send({ error: 'Finalized payroll cannot be changed. Reopen the month first.' })
+      }
+    }
 
     const { error } = await getDb().from('advance_payments').delete().eq('id', id)
-    if (error) return reply.code(400).send({ error: error.message })
+    if (error) {
+      const mapped = payrollWriteHttpError(error)
+      if (mapped) return reply.code(mapped.status).send(mapped.body)
+      return reply.code(400).send({ error: error.message })
+    }
     return { ok: true }
   })
 }

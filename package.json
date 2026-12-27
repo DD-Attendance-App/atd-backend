@@ -10,7 +10,11 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:integration": "node tests/integration/run-integration.mjs",
-    "lint": "tsc -p tsconfig.json --noEmit"
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "qa:bootstrap": "node scripts/local-qa/bootstrap.mjs",
+    "qa:bootstrap:reset": "node scripts/local-qa/bootstrap.mjs --reset",
+    "qa:verify": "node scripts/local-qa/verify-payroll-atomicity.mjs",
+    "qa:start": "node scripts/local-qa/start-stack.mjs"
   },
   "dependencies": {
     "@fastify/cors": "^11.0.1",

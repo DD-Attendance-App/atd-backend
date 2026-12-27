@@ -19,6 +19,7 @@ import { employeeHistoryRoutes } from './routes/employee-history.js'
 import { expenseRoutes } from './routes/expenses.js'
 import { onboardingRoutes } from './routes/onboarding.js'
 import { platformRoutes } from './routes/platform.js'
+import { workspaceRoutes } from './routes/workspaces.js'
 
 export async function buildApp() {
   const app = Fastify({
@@ -44,6 +45,7 @@ export async function buildApp() {
   await app.register(dashboardRoutes)
   await app.register(reportRoutes)
   await app.register(warehouseRoutes)
+  await app.register(workspaceRoutes)
   await app.register(teamRoutes)
   await app.register(employeeRoutes)
   await app.register(attendanceRoutes)

@@ -3,6 +3,7 @@ import fp from 'fastify-plugin'
 import { getDb } from '../db/supabase.js'
 import { verifyAdminToken } from '../lib/admin-jwt.js'
 import { verifyEmpToken } from '../lib/emp-jwt.js'
+import { effectiveAdminRole } from '../lib/effective-admin-role.js'
 import { can, permissionsFor, type Permission } from '../lib/permissions.js'
 import '../types/auth.js'
 
@@ -109,13 +110,14 @@ export const authPlugin = fp(async (app) => {
         }
       }
 
+      const permissionRole = effectiveAdminRole({ is_super_admin, role, company_role })
       req.admin = {
         id: profile.id as string,
         email: (payload.email as string | undefined) ?? (profile.email as string | undefined),
         role,
         display_name: (profile.display_name as string | null) ?? null,
         is_super_admin,
-        permissions: permissionsFor(role),
+        permissions: permissionsFor(permissionRole),
         warehouse_ids,
         company_ids,
         company_id,
@@ -158,7 +160,8 @@ export const authPlugin = fp(async (app) => {
   app.decorate('requirePermission', (permission: Permission) => {
     return async (req: FastifyRequest, reply: FastifyReply) => {
       if (!req.admin) return reply.code(401).send({ error: 'Unauthorized' })
-      if (!can(req.admin.role, permission)) {
+      const role = effectiveAdminRole(req.admin)
+      if (!can(role, permission)) {
         return reply.code(403).send({ error: 'Forbidden' })
       }
     }

@@ -1,7 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify'
 import { z } from 'zod'
 import { getDb } from '../db/supabase.js'
-import { WORKING_DAYS } from '../lib/salary-calculator.js'
+import { loadCompanySalaryWorkingDays } from '../services/salary.js'
 import { hashPin, isValidPinFormat } from '../lib/pin.js'
 import { assertEmployeeWarehouseAccess, assertWarehouseAccess, resolveWarehouseFilter } from '../lib/warehouse-scope.js'
 
@@ -128,7 +128,10 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
     }
     if (!assertWarehouseAccess(req, reply, body.warehouse_id ?? null)) return
 
-    const per_day_rate = Math.round((body.monthly_salary / WORKING_DAYS) * 100) / 100
+    const divisor = req.admin?.company_id
+      ? await loadCompanySalaryWorkingDays(req.admin.company_id)
+      : 26
+    const per_day_rate = Math.round((body.monthly_salary / divisor) * 100) / 100
     const row: Record<string, unknown> = {
       name: body.name,
       emp_code: body.emp_code.trim(),
@@ -231,8 +234,11 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
     }
     if (body.warehouse_id !== undefined) patch.warehouse_id = body.warehouse_id
     if (body.monthly_salary != null) {
+      const divisor = access.company_id
+        ? await loadCompanySalaryWorkingDays(access.company_id)
+        : 26
       patch.monthly_salary = body.monthly_salary
-      patch.per_day_rate = Math.round((body.monthly_salary / WORKING_DAYS) * 100) / 100
+      patch.per_day_rate = Math.round((body.monthly_salary / divisor) * 100) / 100
     }
     if (body.pin) patch.login_pin = await hashPin(body.pin)
 

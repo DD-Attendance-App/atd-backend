@@ -1,20 +1,13 @@
 import type { FastifyPluginAsync } from 'fastify'
 import { z } from 'zod'
+import { getAttendanceDay, saveAttendanceDay } from '../services/attendance-register.js'
 import { getDb } from '../db/supabase.js'
 import { getReadCompanyFilter, getWriteCompanyId } from '../lib/tenant-context.js'
+import { fetchAllPaged } from '../lib/paginate-supabase.js'
 import {
   applyAdminCompanyEq,
-  assertWarehouseAccess,
   canAccessAllWarehouses,
 } from '../lib/warehouse-scope.js'
-
-const bulkSchema = z.object({
-  date: z.string().min(8),
-  marks: z.array(z.object({
-    employee_id: z.string().uuid(),
-    status: z.string().min(1).max(10),
-  })),
-})
 
 export const attendanceRoutes: FastifyPluginAsync = async (app) => {
   app.addHook('preHandler', app.authenticateAdmin)
@@ -54,79 +47,47 @@ export const attendanceRoutes: FastifyPluginAsync = async (app) => {
           else if (!canAccessAllWarehouses(admin)) fb = fb.in('warehouse_id', admin.warehouse_ids)
           const retry = await fb
           if (retry.error) return reply.code(500).send({ error: retry.error.message })
-          const ids = (retry.data ?? []).map((e: { id: string }) => e.id)
-          if (ids.length === 0) return { records: [] }
+          if (!Array.isArray(retry.data)) return reply.code(500).send({ error: 'Employee list unavailable' })
+          const ids = retry.data.map((e: { id: string }) => e.id)
+          if (ids.length === 0) return { records: [], complete: true, count: 0 }
           empIds = ids
         } else {
           return reply.code(500).send({ error: empErr.message })
         }
       } else {
-        const ids = (emps ?? []).map((e: { id: string }) => e.id)
-        if (ids.length === 0) return { records: [] }
+        if (!Array.isArray(emps)) return reply.code(500).send({ error: 'Employee list unavailable' })
+        const ids = emps.map((e: { id: string }) => e.id)
+        if (ids.length === 0) return { records: [], complete: true, count: 0 }
         empIds = ids
       }
     }
 
-    let query = db
-      .from('attendance_records')
-      .select('*')
-      .eq('month', month)
-      .eq('year', year)
-    if (empIds) query = query.in('employee_id', empIds)
-
-    const { data, error } = await query
-    if (error) return reply.code(500).send({ error: error.message })
-    return { records: data ?? [] }
+    const companyId = admin.company_id
+    const paged = await fetchAllPaged(async (from, to) => {
+      let query = db
+        .from('attendance_records')
+        .select('*', { count: 'exact' })
+        .eq('month', month)
+        .eq('year', year)
+        .order('employee_id', { ascending: true })
+        .order('date', { ascending: true })
+        .range(from, to)
+      if (companyId) query = query.eq('company_id', companyId)
+      if (empIds) query = query.in('employee_id', empIds)
+      const res = await query
+      return { data: res.data, error: res.error, count: res.count }
+    })
+    if (paged.error) return reply.code(500).send({ error: paged.error })
+    return { records: paged.rows, complete: true, count: paged.rows.length }
   })
+
+  app.get('/api/admin/attendance/day', {
+    preHandler: [app.requirePermission('attendance:view'), app.requirePermission('employees:view')],
+  }, getAttendanceDay)
 
   app.post('/api/admin/attendance/bulk', {
     preHandler: [app.requirePermission('attendance:edit')],
-  }, async (req, reply) => {
-    const parsed = bulkSchema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
-
-    const { date, marks } = parsed.data
-    if (marks.length === 0) return { saved: 0, records: [] }
-
-    // Verify every employee is in an allowed warehouse
-    const ids = [...new Set(marks.map(m => m.employee_id))]
-    let empQ = getDb().from('employees').select('id, warehouse_id, company_id').in('id', ids)
-    empQ = applyAdminCompanyEq(empQ, req.admin!)
-    let { data: emps, error: empErr } = await empQ
-    if (empErr && /column .*company_id/i.test(empErr.message)) {
-      const retry = await getDb().from('employees').select('id, warehouse_id').in('id', ids)
-      emps = retry.data as typeof emps
-      empErr = retry.error
-    }
-    if (empErr) return reply.code(500).send({ error: empErr.message })
-    if ((emps ?? []).length !== ids.length) {
-      return reply.code(400).send({ error: 'One or more employees not found or outside your company' })
-    }
-    for (const emp of emps ?? []) {
-      if (!assertWarehouseAccess(req, reply, emp.warehouse_id ?? null)) return
-    }
-
-    const d = new Date(date + 'T00:00:00')
-    const month = d.getMonth() + 1
-    const year = d.getFullYear()
-
-    const rows = marks.map(m => ({
-      employee_id: m.employee_id,
-      date,
-      month,
-      year,
-      status: m.status,
-      updated_at: new Date().toISOString(),
-    }))
-
-    const { data, error } = await getDb()
-      .from('attendance_records')
-      .upsert(rows, { onConflict: 'employee_id,date' })
-      .select('*')
-
-    if (error) return reply.code(400).send({ error: error.message })
-    return { saved: data?.length ?? 0, records: data ?? [] }
-  })
+  }, saveAttendanceDay)
 
   app.get('/api/admin/attendance/settings', {
     preHandler: [app.requirePermission('settings:view')],

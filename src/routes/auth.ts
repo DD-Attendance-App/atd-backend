@@ -8,11 +8,16 @@ import { signEmpToken, verifyEmpToken } from '../lib/emp-jwt.js'
 import { permissionsFor } from '../lib/permissions.js'
 import { ensureAdminUserProfile } from '../lib/bootstrap-profile.js'
 import { hashPin, isPinHashed, isValidPinFormat, verifyPin } from '../lib/pin.js'
+import { localQaAuthRoutes } from './local-qa-auth.js'
 
 const loginSchema = z.object({
   emp_code: z.string().min(1).max(32),
   pin: z.string().min(4).max(6),
+  company_id: z.string().uuid().optional(),
 })
+
+const employeeLoginSelect =
+  'id, emp_code, name, login_pin, is_active, monthly_salary, per_day_rate, warehouse_id, company_id, warehouses(id, code, name)'
 
 function bearer(req: { headers: { authorization?: string } }): string | null {
   const h = req.headers.authorization
@@ -21,6 +26,8 @@ function bearer(req: { headers: { authorization?: string } }): string | null {
 }
 
 export const authRoutes: FastifyPluginAsync = async (app) => {
+  await app.register(localQaAuthRoutes)
+
   app.get('/api/auth/capabilities', async () => ({
     registration: !env.BLOCK_SIGNUP_UI,
     publicRegistration: env.PUBLIC_REGISTRATION,
@@ -63,48 +70,72 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     if (!parsed.success) {
       return reply.code(400).send({ error: 'Invalid emp_code or pin' })
     }
-    const { emp_code, pin } = parsed.data
+    const { emp_code, pin, company_id } = parsed.data
     if (!isValidPinFormat(pin)) {
       return reply.code(400).send({ error: 'PIN must be 4–6 digits' })
     }
 
     const db = getDb()
-    const { data: emp, error } = await db
-      .from('employees')
-      .select('id, emp_code, name, login_pin, is_active, monthly_salary, per_day_rate, warehouse_id, warehouses(id, code, name)')
-      .eq('emp_code', emp_code.trim())
-      .maybeSingle()
+    const code = emp_code.trim()
+    let emp: Record<string, unknown> | null = null
 
-    if (error) return reply.code(500).send({ error: error.message })
-    if (!emp || !emp.is_active || !emp.login_pin) {
-      return reply.code(401).send({ error: 'Invalid credentials' })
+    if (env.TENANT_MODE) {
+      const { data, error } = await db
+        .from('employees')
+        .select(employeeLoginSelect)
+        .eq('emp_code', code)
+        .eq('is_active', true)
+      if (error) return reply.code(500).send({ error: error.message })
+      let matches = (data ?? []).filter(row => row.login_pin)
+      if (company_id) matches = matches.filter(row => row.company_id === company_id)
+      if (matches.length > 1) {
+        return reply.code(409).send({
+          error: 'Employee code is used in more than one company. Sign in with your company-specific link or contact an administrator.',
+        })
+      }
+      if (matches.length !== 1) return reply.code(401).send({ error: 'Invalid credentials' })
+      emp = matches[0] as Record<string, unknown>
+    } else {
+      const { data, error } = await db
+        .from('employees')
+        .select(employeeLoginSelect)
+        .eq('emp_code', code)
+        .maybeSingle()
+      if (error) return reply.code(500).send({ error: error.message })
+      if (!data || !data.is_active || !data.login_pin) {
+        return reply.code(401).send({ error: 'Invalid credentials' })
+      }
+      emp = data as Record<string, unknown>
     }
 
-    const ok = await verifyPin(pin, emp.login_pin)
+    const loginPin = String(emp.login_pin)
+    const ok = await verifyPin(pin, loginPin)
     if (!ok) return reply.code(401).send({ error: 'Invalid credentials' })
 
+    const empId = String(emp.id)
     // Upgrade legacy plaintext PIN → bcrypt hash when column allows TEXT
-    if (emp.login_pin && !isPinHashed(emp.login_pin)) {
+    if (loginPin && !isPinHashed(loginPin)) {
       try {
         const hashed = await hashPin(pin)
-        await db.from('employees').update({ login_pin: hashed }).eq('id', emp.id)
+        await db.from('employees').update({ login_pin: hashed }).eq('id', empId)
       } catch {
         /* ignore if column still too short — run compat SQL */
       }
     }
 
-    const token = await signEmpToken({ emp_id: emp.id, emp_code: emp.emp_code })
+    const token = await signEmpToken({ emp_id: empId, emp_code: String(emp.emp_code) })
     const wh = Array.isArray(emp.warehouses) ? emp.warehouses[0] : emp.warehouses
     return {
       token,
       employee: {
-        id: emp.id,
+        id: empId,
         emp_code: emp.emp_code,
         name: emp.name,
         monthly_salary: emp.monthly_salary,
         per_day_rate: emp.per_day_rate,
+        company_id: emp.company_id ?? null,
         warehouse: wh ?? null,
-        warehouse_name: wh?.name ?? null,
+        warehouse_name: (wh as { name?: string } | null)?.name ?? null,
       },
     }
   })
@@ -118,7 +149,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       const payload = await verifyEmpToken(token)
       const { data: emp, error } = await getDb()
         .from('employees')
-        .select('id, emp_code, name, is_active, warehouse_id, warehouses(id, code, name)')
+        .select('id, emp_code, name, is_active, warehouse_id, company_id, warehouses(id, code, name)')
         .eq('id', payload.emp_id)
         .maybeSingle()
       if (!error && emp?.is_active) {
@@ -130,6 +161,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
             emp_code: emp.emp_code,
             name: emp.name,
             role: 'employee' as const,
+            company_id: (emp.company_id as string | null) ?? null,
             warehouse: wh ?? null,
             warehouse_name: wh?.name ?? null,
           },

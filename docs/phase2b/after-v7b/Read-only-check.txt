@@ -1,0 +1,96 @@
+-- ATTIVRO READ ONLY. One SELECT. Aggregate counts and schema indicators only.
+-- Use a fresh editor tab. This is the only live check in the rehearsal package.
+WITH
+visibility AS (
+  SELECT NOT (
+    pg_catalog.row_security_active('public.employee_type_overrides'::regclass)
+    OR pg_catalog.row_security_active('public.employees'::regclass)
+    OR pg_catalog.row_security_active('public.attendance_settings'::regclass)
+  ) AS full_rows
+),
+overrides AS (
+  SELECT count(*) AS total,
+         count(*) FILTER (WHERE e.id IS NULL) AS employee_missing,
+         count(*) FILTER (WHERE e.id IS NOT NULL AND s.code IS NULL) AS company_code_missing,
+         count(*) FILTER (WHERE s.code IS NOT NULL AND s.is_active IS NOT TRUE) AS inactive_code
+  FROM public.employee_type_overrides o
+  LEFT JOIN public.employees e ON e.id=o.employee_id
+  LEFT JOIN public.attendance_settings s ON s.company_id=e.company_id AND s.code=o.type_code
+),
+dupes AS (
+  SELECT count(*) AS n FROM (
+    SELECT 1 FROM public.employee_type_overrides GROUP BY employee_id,type_code HAVING count(*)>1
+  ) d
+),
+codes AS (
+  SELECT count(*) AS exact_groups,
+         count(*) FILTER (WHERE active_companies>1) AS active_groups
+  FROM (
+    SELECT count(DISTINCT company_id) FILTER (WHERE is_active) AS active_companies
+    FROM public.employees WHERE emp_code IS NOT NULL GROUP BY emp_code
+    HAVING count(DISTINCT company_id)>1
+  ) d
+),
+ik AS (
+  SELECT t.relname AS tbl, a.attname AS k1, b.attname AS k2
+  FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class t ON t.oid=i.indrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+  JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attnum=i.indkey[0]
+  JOIN pg_catalog.pg_attribute b ON b.attrelid=t.oid AND b.attnum=i.indkey[1]
+  WHERE n.nspname='public' AND t.relname IN ('employees','employee_type_overrides')
+    AND i.indnkeyatts=2 AND i.indisvalid AND i.indisunique AND i.indimmediate AND i.indisready
+    AND i.indpred IS NULL AND i.indexprs IS NULL
+),
+child AS (
+  SELECT p.oid,p.prosecdef,
+    EXISTS(SELECT 1 FROM unnest(p.proconfig) AS cfg(setting) WHERE setting LIKE 'search_path=%') AS own_path,
+    lower(p.prosrc) LIKE '%from employees%' AS bare_reference,
+    lower(p.prosrc) LIKE '%public.employees%' AS explicit_reference
+  FROM pg_catalog.pg_proc p
+  WHERE p.oid=pg_catalog.to_regprocedure('public.enforce_child_employee_same_company()')
+),
+d AS (
+  SELECT '01 / Override mapping' AS check_name,
+      CASE WHEN NOT v.full_rows THEN 'Visibility limited by RLS. Counts are inconclusive.'
+           WHEN o.employee_missing+o.company_code_missing+u.n>0 THEN 'Stop. Review unmatched or duplicate override rows.'
+           ELSE 'No unmatched or duplicate override rows detected.' END AS result
+  FROM visibility v CROSS JOIN overrides o CROSS JOIN dupes u
+  UNION ALL SELECT '02 / Counts',jsonb_build_object('overrides',o.total,'missing_employee',o.employee_missing,
+    'missing_same_company_code',o.company_code_missing,'inactive_code',o.inactive_code,'duplicate_pairs',u.n)::text
+  FROM overrides o CROSS JOIN dupes u
+  UNION ALL SELECT '03 / Employee login',jsonb_build_object('exact_cross_company_code_groups',exact_groups,
+    'groups_with_two_or_more_active_companies',active_groups)::text FROM codes
+  UNION ALL SELECT '04 / Keys',jsonb_build_object(
+    'override_keys_not_null',(SELECT count(*)=2 FROM pg_catalog.pg_attribute WHERE attrelid='public.employee_type_overrides'::regclass
+      AND attname IN ('employee_id','type_code') AND attnotnull AND NOT attisdropped),
+    'employee_and_type_unique',EXISTS(SELECT 1 FROM ik WHERE tbl='employee_type_overrides'
+      AND ((k1='employee_id' AND k2='type_code') OR (k1='type_code' AND k2='employee_id'))),
+    'company_and_employee_unique',EXISTS(SELECT 1 FROM ik WHERE tbl='employees'
+      AND ((k1='company_id' AND k2='id') OR (k1='id' AND k2='company_id'))),
+    'employee_fk_actions',coalesce((SELECT string_agg(CASE confdeltype
+      WHEN 'c' THEN 'cascade' WHEN 'a' THEN 'no action' WHEN 'r' THEN 'restrict' ELSE 'other' END,',')
+      FROM pg_catalog.pg_constraint WHERE contype='f' AND conrelid='public.employee_type_overrides'::regclass
+      AND confrelid='public.employees'::regclass),'absent'))::text
+  UNION ALL SELECT '05 / Existing trigger',coalesce((SELECT jsonb_build_object(
+    'function_path_set',c.own_path,'bare_employee_reference',c.bare_reference,
+    'explicit_employee_reference',c.explicit_reference,'security_definer',c.prosecdef,
+    'enabled_bindings',(SELECT count(*) FROM pg_catalog.pg_trigger g
+      WHERE g.tgfoid=c.oid AND NOT g.tgisinternal AND g.tgenabled IN ('O','A')))::text FROM child c),'missing')
+  UNION ALL SELECT '06 / Name collisions',jsonb_build_object(
+    'existing_override_triggers',(SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid='public.employee_type_overrides'::regclass AND NOT tgisinternal),
+    'matching_function_names',(SELECT count(*) FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace ns ON ns.oid=p.pronamespace
+      WHERE ns.nspname='public' AND p.proname IN ('fill_override_company_v1','lock_approved_employee_v1','rotate_attendance_revision_v1',
+      'save_attendance_day_v1','review_attendance_request_v1')),
+    'nonstandard_attendance_columns',(SELECT count(*) FROM pg_catalog.pg_attribute a
+      WHERE a.attrelid='public.attendance_records'::regclass AND a.attnum>0 AND NOT a.attisdropped
+      AND a.attname NOT IN ('id','employee_id','date','month','year','status','ot_hours','notes','created_at','updated_at','company_id','revision')))::text
+  UNION ALL SELECT '07 / Override table privileges',jsonb_build_object(
+    'service_select',pg_catalog.has_table_privilege('service_role','public.employee_type_overrides','SELECT'),
+    'service_insert',pg_catalog.has_table_privilege('service_role','public.employee_type_overrides','INSERT'),
+    'service_update',pg_catalog.has_table_privilege('service_role','public.employee_type_overrides','UPDATE'),
+    'service_delete',pg_catalog.has_table_privilege('service_role','public.employee_type_overrides','DELETE'))::text
+  UNION ALL SELECT '08 / Size estimates for staging',jsonb_build_object(
+    'register_MB',pg_catalog.pg_total_relation_size('public.attendance_records'::regclass)/1048576,
+    'overrides_MB',pg_catalog.pg_total_relation_size('public.employee_type_overrides'::regclass)/1048576)::text
+)
+SELECT check_name,result FROM d ORDER BY check_name;

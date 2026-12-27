@@ -31,9 +31,12 @@ async function execFile(rel) {
   await client.query(sql)
 }
 
+const migrationsDir = path.resolve(__dirname, '../../migrations')
+
 async function execMigration(name) {
-  const sql = fs.readFileSync(path.resolve(__dirname, '../../../migrations', name), 'utf8')
-  console.log('>> migrations/' + name)
+  const file = path.join(migrationsDir, name)
+  const sql = fs.readFileSync(file, 'utf8')
+  console.log('>> atd-backend/migrations/' + name)
   await client.query(sql)
 }
 
@@ -55,6 +58,7 @@ try {
     aborted = /P1-C02|atd_migration_control/i.test(String(e.message))
     console.log('abort-without-control:', aborted ? 'OK' : 'UNEXPECTED', String(e.message).split('\n')[0])
   }
+  await client.query('ROLLBACK').catch(() => {})
   if (!aborted) throw new Error('Expected P1-C02 abort without atd_migration_control')
 
   // --- Happy path ---

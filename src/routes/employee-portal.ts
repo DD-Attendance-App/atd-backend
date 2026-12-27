@@ -115,14 +115,17 @@ export const employeePortalRoutes: FastifyPluginAsync = async (app) => {
   app.get('/api/employee/leave-bonus', async (req, reply) => {
     const empId = req.employee!.id
     const db = getDb()
+    const { data: employee, error } = await db.from('employees').select('company_id').eq('id', empId).single()
+    const companyId = employee?.company_id
+    if (error || !companyId) return reply.code(500).send({ error: 'Unable to load leave bonuses.' })
     const [{ data: bonuses, error: e1 }, { data: rules, error: e2 }] = await Promise.all([
       db.from('employee_period_bonuses')
-        .select('id, leave_days, eligible, bonus_amount, notes, finalized_at, created_at, leave_bonus_rules(code, label, period_type, period_start, period_end, max_leave_days, bonus_amount)')
-        .eq('employee_id', empId)
+        .select('id, leave_days, eligible, bonus_amount, notes, finalized_at, created_at, leave_bonus_rules!inner(code, label, period_type, period_start, period_end, max_leave_days, bonus_amount)')
+        .eq('employee_id', empId).eq('company_id', companyId).eq('leave_bonus_rules.company_id', companyId)
         .order('created_at', { ascending: false }),
       db.from('leave_bonus_rules')
         .select('id, code, label, period_type, period_start, period_end, max_leave_days, bonus_amount, is_active')
-        .eq('is_active', true)
+        .eq('company_id', companyId).eq('is_active', true)
         .order('period_end', { ascending: false }),
     ])
     if (e1 && !/does not exist|schema cache/i.test(e1.message)) {

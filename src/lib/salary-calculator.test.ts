@@ -18,9 +18,16 @@ const settings = [
 ]
 
 describe('calculateSalary', () => {
-  it('uses per-day = salary / 26', () => {
+  it('uses per-day = salary / 26 by default', () => {
     const r = calculateSalary({ employee: emp, records: [], settings })
     expect(r.perDay).toBe(1000)
+    expect(r.totalWorkingDays).toBe(26)
+  })
+
+  it('honours a custom working-days divisor', () => {
+    const r = calculateSalary({ employee: emp, records: [], settings, workingDays: 30 })
+    expect(r.perDay).toBeCloseTo(26000 / 30)
+    expect(r.totalWorkingDays).toBe(30)
   })
 
   it('deducts absents and half days', () => {

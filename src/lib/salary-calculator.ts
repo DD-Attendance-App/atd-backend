@@ -1,4 +1,6 @@
-export const WORKING_DAYS = 26
+import { DEFAULT_SALARY_WORKING_DAYS } from './salary-divisor.js'
+
+export { DEFAULT_SALARY_WORKING_DAYS, WORKING_DAYS } from './salary-divisor.js'
 
 export interface SalaryEmployee {
   id: string
@@ -30,7 +32,7 @@ export interface SalaryCalculation {
   absentDays: number
   halfDays: number
   extraDays: number
-  typeBreakdown: { code: string; count: number; amount: number }[]
+  typeBreakdown: { code: string; count: number; amount: number; dayAmount?: number }[]
   absentDeduction: number
   halfdayDeduction: number
   bonusTotal: number
@@ -43,6 +45,11 @@ export interface SalaryCalculation {
   paidAmount: number
   balanceAmount: number
   overpaidAmount: number
+  isFinalized: boolean
+  savedAt: string | null
+  /** Fingerprint of month attendance rows — detects edits after payroll preview (Phase 2B). */
+  attendanceFingerprint?: string
+  payrollPreviewFingerprint?: string
 }
 
 export type CalculateSalaryInput = {
@@ -50,12 +57,16 @@ export type CalculateSalaryInput = {
   records: { status: string }[]
   settings: AttendanceTypeSetting[]
   overrides?: EmployeeOverride[]
+  includeDayAmounts?: boolean
   advanceTotal?: number
   otherDeductions?: number
   additionalWork?: number
   paidAmount?: number
   month?: number
   year?: number
+  workingDays?: number
+  isFinalized?: boolean
+  savedAt?: string | null
 }
 
 /**
@@ -74,9 +85,13 @@ export function calculateSalary(input: CalculateSalaryInput): SalaryCalculation 
     paidAmount = 0,
     month = 0,
     year = 0,
+    workingDays = DEFAULT_SALARY_WORKING_DAYS,
+    isFinalized = false,
+    savedAt = null,
   } = input
 
-  const perDay = employee.monthly_salary / WORKING_DAYS
+  const divisor = workingDays > 0 ? workingDays : DEFAULT_SALARY_WORKING_DAYS
+  const perDay = employee.monthly_salary / divisor
 
   function getEffectiveAmount(code: string, setting: AttendanceTypeSetting): number {
     const ov = overrides.find(o => o.type_code === code)
@@ -108,24 +123,29 @@ export function calculateSalary(input: CalculateSalaryInput): SalaryCalculation 
     if (!setting) continue
 
     let amount = 0
+    // The export uses a full day's pay for worked days, while payroll adds only the bonus.
+    let dayAmount = 0
 
     switch (setting.calc_type) {
       case 'present':
         presentDays += count
-        amount = 0
+        dayAmount = perDay
         break
       case 'absent':
         absentDays += count
         absentDeduction += count * perDay
+        dayAmount = -perDay
         amount = -(count * perDay)
         break
       case 'half':
         halfDays += count
         halfdayDeduction += count * (perDay / 2)
+        dayAmount = -(perDay / 2)
         amount = -(count * (perDay / 2))
         break
       case 'ot_fixed': {
         const rate = getEffectiveAmount(code, setting)
+        dayAmount = perDay + rate
         const bonus = count * rate
         bonusTotal += bonus
         presentDays += count
@@ -134,6 +154,7 @@ export function calculateSalary(input: CalculateSalaryInput): SalaryCalculation 
       }
       case 'per_day_multiply': {
         const mult = getEffectiveMultiplier(code, setting)
+        dayAmount = perDay * mult
         const bonus = count * (mult - 1) * perDay
         bonusTotal += bonus
         presentDays += count
@@ -146,7 +167,7 @@ export function calculateSalary(input: CalculateSalaryInput): SalaryCalculation 
     }
 
     if (count > 0) {
-      typeBreakdown.push({ code, count, amount })
+      typeBreakdown.push({ code, count, amount, ...(input.includeDayAmounts ? { dayAmount } : {}) })
     }
   }
 
@@ -172,7 +193,7 @@ export function calculateSalary(input: CalculateSalaryInput): SalaryCalculation 
     employee,
     month,
     year,
-    totalWorkingDays: WORKING_DAYS,
+    totalWorkingDays: divisor,
     perDay,
     presentDays,
     absentDays,
@@ -191,5 +212,7 @@ export function calculateSalary(input: CalculateSalaryInput): SalaryCalculation 
     paidAmount,
     balanceAmount,
     overpaidAmount,
+    isFinalized,
+    savedAt,
   }
 }

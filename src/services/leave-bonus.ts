@@ -1,18 +1,5 @@
 import { getDb } from '../db/supabase.js'
 
-export type LeaveBonusRule = {
-  id: string
-  code: string
-  label: string
-  period_type: string
-  period_start: string
-  period_end: string
-  max_leave_days: number
-  bonus_amount: number
-  count_statuses: string[]
-  is_active: boolean
-}
-
 export type PeriodWindow = { key: string; label: string; from: string; to: string }
 
 function iso(d: Date) {
@@ -42,66 +29,135 @@ export function leaveWindowsForYear(year: number): PeriodWindow[] {
 
 export async function countLeaveDays(opts: {
   employeeId: string
+  companyId: string
   from: string
   to: string
   statuses?: string[]
 }): Promise<number> {
   const statuses = opts.statuses?.length ? opts.statuses : ['L']
-  const { data, error } = await getDb()
+  const { count, error } = await getDb()
     .from('attendance_records')
-    .select('date, status')
+    .select('date', { count: 'exact', head: true })
+    .eq('company_id', opts.companyId)
     .eq('employee_id', opts.employeeId)
     .gte('date', opts.from)
     .lte('date', opts.to)
     .in('status', statuses)
 
-  if (error) throw error
-  return (data ?? []).length
+  if (error || count == null) throw new Error('Unable to count leave days.')
+  return count
 }
 
-export async function computeRuleForEmployees(rule: LeaveBonusRule, employeeIds?: string[]) {
+type BonusScope = {
+  companyId: string
+  warehouseIds: string[] | null
+  ruleId: string
+  employeeIds?: string[]
+}
+
+export class BonusRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message)
+  }
+}
+
+type Employee = { id: string; emp_code: string; name: string }
+
+async function selectedEmployees(scope: BonusScope) {
+  const { companyId, warehouseIds, employeeIds } = scope
+  const requested = employeeIds === undefined ? null : new Set(employeeIds)
+  const employees = new Map<string, Employee>()
+  if (requested?.size === 0) return employees
+
+  // The server can cap a page below the requested size. Advance by the actual
+  // number received, and require one stable, complete set before computing.
+  let total: number | undefined
+  do {
+    let query = getDb().from('employees')
+      .select('id, emp_code, name, company_id, warehouse_id, is_active', { count: 'exact' })
+      .eq('company_id', companyId).eq('is_active', true)
+      .order('id')
+    if (warehouseIds) query = query.in('warehouse_id', warehouseIds)
+    if (requested) query = query.in('id', [...requested])
+
+    const { data, error, count } = await query.range(employees.size, employees.size + 499)
+    if (error || !data || count == null || (total !== undefined && count !== total)
+      || (!data.length && employees.size < count) || employees.size + data.length > count) {
+      throw new Error('Incomplete employee lookup.')
+    }
+    total = count
+    for (const emp of data) {
+      if (!emp.id || employees.has(emp.id) || emp.company_id !== companyId || !emp.is_active
+        || (warehouseIds && !warehouseIds.includes(emp.warehouse_id))
+        || (requested && !requested.has(emp.id))) {
+        throw new Error('Invalid employee lookup.')
+      }
+      employees.set(emp.id, { id: emp.id, name: emp.name, emp_code: emp.emp_code })
+    }
+  } while (employees.size < total)
+
+  if (requested && employees.size !== requested.size) {
+    throw new BonusRequestError(400, 'One or more selected employees are unavailable.')
+  }
+  return employees
+}
+
+export async function computeRuleForEmployees(scope: BonusScope) {
+  const { companyId, ruleId, warehouseIds } = scope
+  if (!companyId?.trim() || (warehouseIds !== null && !warehouseIds?.length)) {
+    throw new BonusRequestError(403, 'Company and warehouse access required.')
+  }
   const db = getDb()
-  let empQuery = db.from('employees').select('id, emp_code, name, is_active').eq('is_active', true)
-  if (employeeIds?.length) empQuery = empQuery.in('id', employeeIds)
-  const { data: employees, error: e1 } = await empQuery
-  if (e1) throw e1
+  const { data: rule, error } = await db.from('leave_bonus_rules').select('*')
+    .eq('id', ruleId).eq('company_id', companyId).maybeSingle()
+  if (error) throw new Error('Unable to load leave bonus rule.')
+  if (!rule || rule.id !== ruleId || rule.company_id !== companyId) {
+    throw new BonusRequestError(404, 'Rule not found')
+  }
 
-  const statuses = rule.count_statuses?.length ? rule.count_statuses : ['L']
-  const results = []
+  const employees = await selectedEmployees(scope)
+  if (!employees.size) return []
 
-  for (const emp of employees ?? []) {
+  const rows = []
+  for (const emp of employees.values()) {
     const leaveDays = await countLeaveDays({
       employeeId: emp.id,
+      companyId,
       from: rule.period_start,
       to: rule.period_end,
-      statuses,
+      statuses: rule.count_statuses,
     })
     const eligible = leaveDays <= Number(rule.max_leave_days)
-    const bonusAmount = eligible ? Number(rule.bonus_amount) : 0
-    const row = {
+    rows.push({
       employee_id: emp.id,
+      company_id: companyId,
       rule_id: rule.id,
       leave_days: leaveDays,
       eligible,
-      bonus_amount: bonusAmount,
+      bonus_amount: eligible ? Number(rule.bonus_amount) : 0,
       notes: eligible
         ? `≤ ${rule.max_leave_days} leaves — bonus eligible`
         : `> ${rule.max_leave_days} leaves — not eligible`,
       finalized_at: new Date().toISOString(),
-    }
-
-    const { data: saved, error } = await db
-      .from('employee_period_bonuses')
-      .upsert(row, { onConflict: 'employee_id,rule_id' })
-      .select('*')
-      .single()
-    if (error) throw error
-
-    results.push({
-      ...saved,
-      employee: { id: emp.id, emp_code: emp.emp_code, name: emp.name },
     })
   }
 
-  return results
+  // Finish every read before issuing the upsert. A lost or truncated response
+  // cannot establish whether the rows were saved.
+  try {
+    const { data, error: writeError } = await db.from('employee_period_bonuses')
+      .upsert(rows, { onConflict: 'employee_id,rule_id' }).select('*')
+    if (writeError || !data || data.length !== employees.size) throw new Error()
+    const seen = new Set<string>()
+    return data.map(saved => {
+      const employee = employees.get(saved.employee_id)
+      if (!employee || seen.has(employee.id) || saved.rule_id !== ruleId || saved.company_id !== companyId) {
+        throw new Error()
+      }
+      seen.add(employee.id)
+      return { ...saved, employee }
+    })
+  } catch {
+    throw new BonusRequestError(500, 'Unable to confirm bonus saves. Check results before retrying.')
+  }
 }

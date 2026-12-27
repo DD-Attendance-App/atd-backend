@@ -460,18 +460,50 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
       }
     }
 
-    await db.from('warehouse_members').delete().eq('user_id', id)
-    if (admin.company_id) {
-      await db.from('company_members').delete().eq('user_id', id).eq('company_id', admin.company_id)
-    }
-    await db.from('user_profiles').delete().eq('id', id)
-    const { error } = await db.auth.admin.deleteUser(id)
-    if (error) {
-      return reply.code(400).send({
-        error: `Profile removed, but Auth delete failed: ${error.message}`,
+    if (!admin.company_id) {
+      return reply.code(403).send({
+        error: 'Select a company first. Removing a user from the workspace requires company context; global account deletion is not available here.',
       })
     }
-    return { success: true }
+
+    const { data: companyWarehouses, error: whErr } = await db
+      .from('warehouses')
+      .select('id')
+      .eq('company_id', admin.company_id)
+    if (whErr) return reply.code(500).send({ error: whErr.message })
+
+    const warehouseIds = (companyWarehouses ?? []).map(w => w.id as string).filter(Boolean)
+    if (warehouseIds.length > 0) {
+      const { error: rmWh } = await db
+        .from('warehouse_members')
+        .delete()
+        .eq('user_id', id)
+        .in('warehouse_id', warehouseIds)
+      if (rmWh) return reply.code(500).send({ error: rmWh.message })
+    }
+
+    const { error: rmCo } = await db
+      .from('company_members')
+      .delete()
+      .eq('user_id', id)
+      .eq('company_id', admin.company_id)
+    if (rmCo) return reply.code(500).send({ error: rmCo.message })
+
+    const { count: remaining, error: leftErr } = await db
+      .from('company_members')
+      .select('company_id', { count: 'exact', head: true })
+      .eq('user_id', id)
+    if (leftErr && !isMissingRelation(leftErr.message)) {
+      return reply.code(500).send({ error: leftErr.message })
+    }
+
+    return {
+      success: true,
+      scope: 'company',
+      removed_from_company_id: admin.company_id,
+      memberships_remaining: remaining ?? 0,
+      auth_preserved: true,
+    }
   })
 
   app.post('/api/admin/team', {
@@ -627,5 +659,91 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
 
     if (error) return reply.code(500).send({ error: error.message })
     return { success: true }
+  })
+
+  /** Read-only: Auth / profile rows missing expected membership (no deletes). */
+  app.get('/api/admin/team/auth-orphans', {
+    preHandler: [app.authenticateAdmin, app.requirePermission('users:manage')],
+  }, async (req, reply) => {
+    const admin = req.admin!
+    const db = getDb()
+
+    type Row = {
+      id: string
+      email: string | null
+      display_name: string | null
+      kind: 'auth_without_profile' | 'profile_without_membership' | 'warehouse_without_company'
+      detail: string
+    }
+    const rows: Row[] = []
+
+    const [{ data: profiles, error: pErr }, { data: companyMem, error: cErr }, { data: whMem, error: wErr }] =
+      await Promise.all([
+        db.from('user_profiles').select('id, email, display_name, role, is_active'),
+        db.from('company_members').select('user_id, company_id, is_active'),
+        db.from('warehouse_members').select('user_id, warehouse_id'),
+      ])
+
+    if (pErr) return reply.code(500).send({ error: pErr.message })
+    if (cErr && !isMissingRelation(cErr.message)) return reply.code(500).send({ error: cErr.message })
+    if (wErr) return reply.code(500).send({ error: wErr.message })
+
+    const activeCompanyUsers = new Set(
+      (companyMem ?? []).filter(m => m.is_active !== false).map(m => m.user_id as string),
+    )
+    const warehouseUsers = new Set((whMem ?? []).map(m => m.user_id as string))
+    const profileIds = new Set((profiles ?? []).map(p => p.id as string))
+
+    for (const p of profiles ?? []) {
+      if (p.role === 'super_admin' || p.is_active === false) continue
+      const id = p.id as string
+      const inCompany = activeCompanyUsers.has(id)
+      const inWarehouse = warehouseUsers.has(id)
+      if (!inCompany && !inWarehouse) {
+        rows.push({
+          id,
+          email: (p.email as string | null) ?? null,
+          display_name: (p.display_name as string | null) ?? null,
+          kind: 'profile_without_membership',
+          detail: 'user_profiles row exists but no active company or site membership',
+        })
+      } else if (inWarehouse && !inCompany) {
+        rows.push({
+          id,
+          email: (p.email as string | null) ?? null,
+          display_name: (p.display_name as string | null) ?? null,
+          kind: 'warehouse_without_company',
+          detail: 'Site membership without active company membership (P1-C07 risk)',
+        })
+      }
+    }
+
+    let page = 1
+    for (let scanned = 0; scanned < 2000; scanned += 200) {
+      const { data: authPage, error: authErr } = await db.auth.admin.listUsers({ page, perPage: 200 })
+      if (authErr) {
+        req.log.warn({ err: authErr.message }, 'auth orphan scan skipped')
+        break
+      }
+      for (const u of authPage.users ?? []) {
+        if (!profileIds.has(u.id)) {
+          rows.push({
+            id: u.id,
+            email: u.email ?? null,
+            display_name: null,
+            kind: 'auth_without_profile',
+            detail: 'Supabase Auth user without user_profiles row',
+          })
+        }
+      }
+      if ((authPage.users ?? []).length < 200) break
+      page += 1
+    }
+
+    return {
+      orphans: rows.sort((a, b) => (a.email ?? '').localeCompare(b.email ?? '')),
+      count: rows.length,
+      read_only: true,
+    }
   })
 }

@@ -1,7 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify'
 import { getDb } from '../db/supabase.js'
 import { aggregateSalaryTotals } from '../lib/salary-totals.js'
-import { applyAdminCompanyEq, resolveWarehouseFilter } from '../lib/warehouse-scope.js'
+import { resolveWarehouseFilter } from '../lib/warehouse-scope.js'
 import { computeEmployeeSalary } from '../services/salary.js'
 
 export const dashboardRoutes: FastifyPluginAsync = async (app) => {
@@ -18,31 +18,15 @@ export const dashboardRoutes: FastifyPluginAsync = async (app) => {
     const month = today.getMonth() + 1
     const year = today.getFullYear()
 
-    const admin = req.admin!
-
-    let empIdQuery = applyAdminCompanyEq(
-      db.from('employees').select('id').eq('is_active', true),
-      admin,
-    )
+    const companyId = req.admin!.company_id
+    if (!companyId) return reply.code(403).send({ error: 'Select a company first.' })
+    let empIdQuery = db.from('employees').select('id').eq('company_id', companyId).eq('is_active', true)
     if (scope.filterIds?.length === 1) empIdQuery = empIdQuery.eq('warehouse_id', scope.filterIds[0])
     else if (scope.filterIds && scope.filterIds.length > 1) empIdQuery = empIdQuery.in('warehouse_id', scope.filterIds)
 
     const { data: empRows, error: empErr } = await empIdQuery
-    let empIds: string[]
-    if (empErr) {
-      if (/column .*company_id/i.test(empErr.message)) {
-        let fb = db.from('employees').select('id').eq('is_active', true)
-        if (scope.filterIds?.length === 1) fb = fb.eq('warehouse_id', scope.filterIds[0])
-        else if (scope.filterIds && scope.filterIds.length > 1) fb = fb.in('warehouse_id', scope.filterIds)
-        const retry = await fb
-        if (retry.error) return reply.code(500).send({ error: retry.error.message })
-        empIds = (retry.data ?? []).map((e: { id: string }) => e.id)
-      } else {
-        return reply.code(500).send({ error: empErr.message })
-      }
-    } else {
-      empIds = (empRows ?? []).map((e: { id: string }) => e.id)
-    }
+    if (empErr || !empRows) return reply.code(500).send({ error: 'Unable to load employees. Please retry.' })
+    const empIds = empRows.map(e => e.id)
     if (empIds.length === 0) {
       return {
         today: todayStr,
@@ -53,10 +37,8 @@ export const dashboardRoutes: FastifyPluginAsync = async (app) => {
       }
     }
 
-    let empCountQ = applyAdminCompanyEq(
-      db.from('employees').select('*', { count: 'exact', head: true }).eq('is_active', true),
-      admin,
-    )
+    let empCountQ = db.from('employees').select('*', { count: 'exact', head: true })
+      .eq('company_id', companyId).eq('is_active', true)
     if (scope.filterIds?.length === 1) empCountQ = empCountQ.eq('warehouse_id', scope.filterIds[0])
     else if (scope.filterIds && scope.filterIds.length > 1) empCountQ = empCountQ.in('warehouse_id', scope.filterIds)
 
@@ -75,7 +57,7 @@ export const dashboardRoutes: FastifyPluginAsync = async (app) => {
     else if (scope.filterIds && scope.filterIds.length > 1) recentQ = recentQ.in('employees.warehouse_id', scope.filterIds)
 
     const salarySummariesPromise = Promise.all(
-      empIds.map((id: string) => computeEmployeeSalary({ employeeId: id, month, year })),
+      empIds.map((id: string) => computeEmployeeSalary({ employeeId: id, companyId, month, year })),
     )
 
     const [

@@ -12,7 +12,8 @@ import {
   styleHeaderRow,
   workbookBuffer,
 } from '../lib/excel-style.js'
-import { applyAdminCompanyEq, resolveWarehouseFilter } from '../lib/warehouse-scope.js'
+import { fetchAllPaged } from '../lib/paginate-supabase.js'
+import { resolveWarehouseFilter } from '../lib/warehouse-scope.js'
 
 const MONTH_NAMES = [
   '', 'January', 'February', 'March', 'April', 'May', 'June',
@@ -85,6 +86,17 @@ export const reportRoutes: FastifyPluginAsync = async (app) => {
     const scope = resolveWarehouseFilter(req.admin!, q.warehouse_id, reply)
     if (!scope.ok) return
 
+    const needAttendance = type === 'attendance' || type === 'full'
+    const needSalary = type === 'salary' || needAttendance
+    const needAdvances = type === 'advances' || needAttendance
+    const needBank = needAttendance || type === 'bank'
+    const needAmounts = type === 'amounts' || type === 'full'
+    const needSettings = type === 'settings' || type === 'full'
+    const companyId = req.admin!.company_id
+    if (!companyId && (needSalary || needAmounts || needSettings)) {
+      return reply.code(403).send({ error: 'Select a company first.' })
+    }
+
     const reportFailure = () => reply.code(500).send({ error: 'Unable to prepare the report. Please retry.' })
     const db = getDb()
     const monthLabel = `${MONTH_NAMES[month]} ${year}`
@@ -106,38 +118,50 @@ export const reportRoutes: FastifyPluginAsync = async (app) => {
     const reportScope = warehouseTitle
     const warehouseId = scope.filterIds?.length === 1 ? scope.filterIds[0] : ''
 
-    let empQuery = applyAdminCompanyEq(
-      db.from('employees')
-        .select('id, emp_code, name, monthly_salary, phone, joining_date, warehouse_id, warehouses(id, code, name)')
-        .eq('is_active', true)
-        .order('emp_code'),
-      req.admin!,
-    )
+    let empQuery = db.from('employees')
+      .select('id, emp_code, name, monthly_salary, phone, joining_date, warehouse_id, warehouses(id, code, name)')
+      .eq('is_active', true)
+      .order('emp_code')
+    if (companyId) empQuery = empQuery.eq('company_id', companyId)
     if (scope.filterIds?.length === 1) empQuery = empQuery.eq('warehouse_id', scope.filterIds[0])
     else if (scope.filterIds && scope.filterIds.length > 1) empQuery = empQuery.in('warehouse_id', scope.filterIds)
 
     const inputs = await Promise.all([
       empQuery,
-      db.from('attendance_records').select('employee_id, date, status').eq('month', month).eq('year', year),
       db.from('advance_payments').select('*').eq('deduct_month', month).eq('deduct_year', year),
       db.from('advance_payments').select('*').order('date', { ascending: false }),
       db.from('employee_bank_details').select('*'),
-      db.from('attendance_settings').select('code, label, calc_type, fixed_amount, multiplier, is_active').order('sort_order'),
+      needSettings
+        ? db.from('attendance_settings').select('code, label, calc_type, fixed_amount, multiplier, is_active')
+          .eq('company_id', companyId).order('sort_order')
+        : { data: [], error: null },
     ]).catch(() => null)
     if (!inputs) return reportFailure()
     const [
       { data: employees, error: e1 },
-      { data: attendance, error: e2 },
       { data: monthAdvances, error: e3 },
       { data: allAdvances, error: e4 },
       { data: banks, error: e5 },
       { data: settings, error: e6 },
     ] = inputs
-    if (e1 || e2 || e3 || e4 || e6 || !employees) return reportFailure()
+    if (e1 || e3 || e4 || e6 || !employees) return reportFailure()
+
+    let attendance: AttRow[] = []
+    if (needAttendance || needAmounts) {
+      const paged = await fetchAllPaged<AttRow>(async (from, to) => {
+        const res = await db.from('attendance_records').select('employee_id, date, status', { count: 'exact' })
+          .eq('company_id', companyId).eq('month', month).eq('year', year)
+          .order('employee_id').order('date')
+          .range(from, to)
+        return { data: res.data, error: res.error, count: res.count }
+      })
+      if (paged.error) return reportFailure()
+      attendance = paged.rows
+    }
     if (e5 && !/does not exist|relation|schema cache/i.test(e5.message)) return reportFailure()
 
     const emps = employees as Emp[]
-    const att = (attendance ?? []) as AttRow[]
+    const att = attendance
     const advMonth = (monthAdvances ?? []) as AdvRow[]
     const advAll = (allAdvances ?? []) as AdvRow[]
     const bankList = (e5 ? [] : (banks ?? [])) as Bank[]
@@ -145,19 +169,14 @@ export const reportRoutes: FastifyPluginAsync = async (app) => {
     const empById = new Map(emps.map(e => [e.id, e]))
     const empIds = new Set(emps.map(e => e.id))
 
-    const needAttendance = type === 'attendance' || type === 'full'
-    const needSalary = type === 'salary' || type === 'attendance' || type === 'full'
-    const needAdvances = type === 'advances' || type === 'attendance' || type === 'full'
-    const needBank = type === 'attendance' || type === 'full' || type === 'bank'
-    const needAmounts = type === 'amounts' || type === 'full'
-    const needSettings = type === 'settings' || type === 'full'
-
     // Pair each selected employee with a complete result before creating any sheets.
-    const payroll: { emp: Emp; salary: SalaryCalculation }[] = []
+    const payroll: { emp: Emp; salary: SalaryCalculation; dayRates: Map<string, number> }[] = []
     if (needSalary || needAmounts) {
       try {
         for (const emp of emps) {
-          const salary = await computeEmployeeSalary({ employeeId: emp.id, month, year })
+          const salary = await computeEmployeeSalary({
+            employeeId: emp.id, companyId, month, year, includeDayAmounts: needAmounts,
+          })
           if (!salary || salary.employee?.id !== emp.id || !Number.isFinite(salary.perDay)) {
             return reportFailure()
           }
@@ -166,7 +185,14 @@ export const reportRoutes: FastifyPluginAsync = async (app) => {
             salary.otAmount, salary.additionalWork, salary.advanceTotal, salary.otherDeductions,
             salary.grossEarning, salary.payableAmount, salary.paidAmount, salary.balanceAmount,
           ].every(Number.isFinite)) return reportFailure()
-          payroll.push({ emp, salary })
+          const dayRates = new Map<string, number>()
+          if (needAmounts) {
+            for (const { code, dayAmount } of salary.typeBreakdown) {
+              if (dayAmount == null || !Number.isFinite(dayAmount) || dayRates.has(code)) return reportFailure()
+              dayRates.set(code, dayAmount)
+            }
+          }
+          payroll.push({ emp, salary, dayRates })
         }
       } catch {
         return reportFailure()
@@ -362,13 +388,12 @@ export const reportRoutes: FastifyPluginAsync = async (app) => {
     }
 
     if (needAmounts) {
-      const settingByCode = new Map((settings ?? []).map(s => [s.code, s]))
       const ws = wb.addWorksheet('Day Amounts', { views: [{ state: 'frozen', ySplit: 4, xSplit: 3 }] })
       const headers = ['Warehouse', 'Name', 'Emp Code', 'Per Day', ...Array.from({ length: daysInMonth }, (_, i) => String(i + 1)), 'Month Total']
       addSheetHeader(ws, `DDW DAY AMOUNTS — ${monthLabel} · ${reportScope}`, `${generated} · Positive = earning · Negative = deduction`, headers.length)
       styleHeaderRow(ws.addRow(headers))
 
-      payroll.forEach(({ emp, salary: s }, i) => {
+      for (const [i, { emp, salary: s, dayRates }] of payroll.entries()) {
         const perDay = s.perDay
         const dayAmts: (number | string)[] = []
         let monthTotal = 0
@@ -376,29 +401,15 @@ export const reportRoutes: FastifyPluginAsync = async (app) => {
           const ds = `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`
           const rec = att.find(a => a.employee_id === emp.id && a.date === ds)
           const code = rec?.status ?? ''
-          let dayAmt = 0
-          if (code) {
-            const setting = settingByCode.get(code)
-            if (setting) {
-              const fixed = Number(setting.fixed_amount ?? 0)
-              const mult = Number(setting.multiplier ?? 1)
-              switch (setting.calc_type) {
-                case 'present': dayAmt = perDay; break
-                case 'absent': dayAmt = -perDay; break
-                case 'half': dayAmt = -(perDay / 2); break
-                case 'ot_fixed': dayAmt = perDay + fixed; break
-                case 'per_day_multiply': dayAmt = perDay * mult; break
-                default: dayAmt = 0
-              }
-            }
-          }
-          dayAmt = round2(dayAmt)
+          const rate = code ? dayRates.get(code) : 0
+          if (rate == null) return reportFailure()
+          const dayAmt = round2(rate)
           monthTotal += dayAmt
           dayAmts.push(code ? dayAmt : '')
         }
         const row = ws.addRow([warehouseNameOf(emp), emp.name, emp.emp_code, round2(perDay), ...dayAmts, round2(monthTotal)])
         styleDataRow(row, i % 2 === 1)
-      })
+      }
       const dataEnd = ws.lastRow?.number ?? 5
       moneyCols(ws, [4, 4 + daysInMonth + 1], 5, dataEnd)
       autoWidth(ws, 5, 14)

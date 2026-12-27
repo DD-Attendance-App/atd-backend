@@ -1,9 +1,9 @@
 # Salary calculation rules (source of truth)
 
-Working days divisor: **26** (fixed).
+Working days divisor: **per company** (`companies.salary_working_days`), default **26**.
 
 ```
-perDay = monthly_salary / 26
+perDay = monthly_salary / salary_working_days
 
 For each attendance status code (from attendance_settings):
   present           → count present; amount 0

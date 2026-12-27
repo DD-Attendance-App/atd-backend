@@ -1,16 +1,326 @@
 import type { FastifyPluginAsync } from 'fastify'
 import { z } from 'zod'
+import { env } from '../config.js'
 import { getDb } from '../db/supabase.js'
-import { computeEmployeeSalary, salaryToDbRow } from '../services/salary.js'
+import { normalizeSalaryWorkingDays } from '../lib/salary-divisor.js'
 import { aggregateSalaryTotals } from '../lib/salary-totals.js'
 import {
-  applyAdminCompanyEq,
   assertEmployeeWarehouseAccess,
   resolveWarehouseFilter,
 } from '../lib/warehouse-scope.js'
+import { payrollWriteHttpError } from '../lib/payroll-conflict.js'
+import {
+  loadPayrollMonthRow,
+  payrollAttendanceStale,
+  payrollEmployeeSalaryStale,
+  payrollPreviewStale,
+  payrollSaveStale,
+} from '../services/payroll-guard.js'
+import { patchEmployeeMonthlySalary } from '../services/employee-salary-patch.js'
+import {
+  computeEmployeeSalary,
+  loadCompanySalaryWorkingDays,
+  salaryToDbRow,
+} from '../services/salary.js'
+
+const periodSchema = z.object({
+  month: z.number().int().min(1).max(12),
+  year: z.number().int().min(2000),
+})
+
+const saveSchema = periodSchema.extend({
+  extra_work_amount: z.number().min(0).default(0),
+  other_deductions: z.number().min(0).default(0),
+  paid_amount: z.number().min(0).default(0),
+  expected_saved_at: z.string().nullish(),
+  expected_attendance_fingerprint: z.string().min(1).nullish(),
+  expected_payroll_preview_fingerprint: z.string().min(1).nullish(),
+  expected_employee_monthly_salary: z.number().nonnegative().nullish(),
+  employee_monthly_salary: z.number().nonnegative().optional(),
+})
+
+type PayrollWriteResult =
+  | { ok: true; salary: Awaited<ReturnType<typeof computeEmployeeSalary>> }
+  | { ok: false; status: number; body: Record<string, unknown> }
+
+function payrollRpcRowPayload(row: ReturnType<typeof salaryToDbRow>): Record<string, unknown> {
+  const { employee_id: _e, month: _m, year: _y, updated_at: _u, ...rest } = row
+  return rest
+}
+
+function isMissingPayrollRpc(error: { message?: string; code?: string }): boolean {
+  const msg = error.message ?? ''
+  return error.code === 'PGRST202'
+    || /upsert_payroll_month_v1/i.test(msg)
+    || /Could not find the function/i.test(msg)
+}
+
+async function writePayrollMonthAtomic(opts: {
+  companyId: string
+  empId: string
+  month: number
+  year: number
+  extra_work_amount: number
+  other_deductions: number
+  paid_amount: number
+  is_finalized: boolean
+  writeSalary: Awaited<ReturnType<typeof computeEmployeeSalary>>
+  applyEmployeeSalaryPatch: boolean
+  employee_monthly_salary?: number | null
+}): Promise<
+  | { ok: true }
+  | { ok: false; missing: true }
+  | { ok: false; status: number; body: Record<string, unknown> }
+> {
+  const row = salaryToDbRow(opts.writeSalary, { is_finalized: opts.is_finalized })
+  const pRow = payrollRpcRowPayload(row)
+
+  const { error } = await getDb().rpc('upsert_payroll_month_v1', {
+    p_company_id: opts.companyId,
+    p_employee_id: opts.empId,
+    p_month: opts.month,
+    p_year: opts.year,
+    p_extra_work: opts.extra_work_amount,
+    p_other_deductions: opts.other_deductions,
+    p_paid_amount: opts.paid_amount,
+    p_is_finalized: opts.is_finalized,
+    p_row: pRow,
+    p_employee_monthly_salary: opts.applyEmployeeSalaryPatch ? opts.employee_monthly_salary : null,
+  })
+
+  if (!error) return { ok: true }
+  if (isMissingPayrollRpc(error)) return { ok: false, missing: true }
+  const mapped = payrollWriteHttpError(error)
+  if (mapped) return { ok: false, status: mapped.status, body: mapped.body }
+  return { ok: false, status: 500, body: { error: error.message } }
+}
+
+async function upsertPayroll(opts: {
+  empId: string
+  companyId: string
+  month: number
+  year: number
+  extra_work_amount: number
+  other_deductions: number
+  paid_amount: number
+  expected_saved_at?: string | null
+  expected_attendance_fingerprint?: string | null
+  expected_payroll_preview_fingerprint?: string | null
+  expected_employee_monthly_salary?: number | null
+  employee_monthly_salary?: number
+  finalize?: boolean
+}): Promise<PayrollWriteResult> {
+  const {
+    empId, companyId, month, year,
+    extra_work_amount, other_deductions, paid_amount,
+    expected_saved_at,
+    expected_attendance_fingerprint,
+    expected_payroll_preview_fingerprint,
+    expected_employee_monthly_salary,
+    employee_monthly_salary,
+    finalize,
+  } = opts
+
+  const existing = await loadPayrollMonthRow(companyId, empId, month, year)
+  if (existing?.is_finalized) {
+    return {
+      ok: false,
+      status: 409,
+      body: { error: 'Finalized payroll cannot be changed. Reopen the month first.' },
+    }
+  }
+  if (payrollSaveStale(existing, expected_saved_at)) {
+    return {
+      ok: false,
+      status: 409,
+      body: {
+        error: 'Payroll was updated elsewhere. Reload and save again with the latest figures.',
+        reason: 'stale',
+      },
+    }
+  }
+
+  let salary = await computeEmployeeSalary({
+    employeeId: empId,
+    companyId,
+    month,
+    year,
+    additionalWork: extra_work_amount,
+    otherDeductions: other_deductions,
+    paidAmount: paid_amount,
+  })
+
+  if (payrollPreviewStale(salary.payrollPreviewFingerprint ?? '', expected_payroll_preview_fingerprint)) {
+    return {
+      ok: false,
+      status: 409,
+      body: {
+        error: 'Payroll inputs changed (attendance, advances, rates, or settings). Reload and save again.',
+        reason: 'preview',
+      },
+    }
+  }
+
+  if (payrollAttendanceStale(salary.attendanceFingerprint ?? '', expected_attendance_fingerprint)) {
+    return {
+      ok: false,
+      status: 409,
+      body: {
+        error: 'Attendance changed since you opened this payroll. Reload and save again.',
+        reason: 'attendance',
+      },
+    }
+  }
+
+  if (payrollEmployeeSalaryStale(salary.employee.monthly_salary, expected_employee_monthly_salary)) {
+    return {
+      ok: false,
+      status: 409,
+      body: {
+        error: 'Employee base salary changed elsewhere. Reload and save again.',
+        reason: 'employee_salary',
+      },
+    }
+  }
+
+  const needsSalaryPatch = employee_monthly_salary != null
+    && Math.abs(employee_monthly_salary - salary.employee.monthly_salary) > 0.001
+
+  let writeSalary = salary
+  if (needsSalaryPatch) {
+    writeSalary = await computeEmployeeSalary({
+      employeeId: empId,
+      companyId,
+      month,
+      year,
+      additionalWork: extra_work_amount,
+      otherDeductions: other_deductions,
+      paidAmount: paid_amount,
+      monthlySalaryOverride: employee_monthly_salary,
+    })
+  }
+
+  const is_finalized = finalize ? true : existing?.is_finalized ?? false
+  const atomic = await writePayrollMonthAtomic({
+    companyId,
+    empId,
+    month,
+    year,
+    extra_work_amount,
+    other_deductions,
+    paid_amount,
+    is_finalized,
+    writeSalary,
+    employee_monthly_salary,
+    applyEmployeeSalaryPatch: needsSalaryPatch,
+  })
+  if (atomic.ok) {
+    const saved = await computeEmployeeSalary({
+      employeeId: empId,
+      companyId,
+      month,
+      year,
+      additionalWork: extra_work_amount,
+      otherDeductions: other_deductions,
+      paidAmount: paid_amount,
+    })
+    return { ok: true, salary: saved }
+  }
+
+  if ('missing' in atomic && atomic.missing) {
+    if (env.LOCAL_QA) {
+      return {
+        ok: false,
+        status: 503,
+        body: { error: 'Atomic payroll RPC upsert_payroll_month_v1 is required in LOCAL_QA but is missing.' },
+      }
+    }
+  } else {
+    const err = atomic as { ok: false; status: number; body: Record<string, unknown> }
+    return { ok: false, status: err.status, body: err.body }
+  }
+
+  if (needsSalaryPatch) {
+    try {
+      await patchEmployeeMonthlySalary(companyId, empId, employee_monthly_salary!)
+    } catch (e) {
+      return {
+        ok: false,
+        status: 400,
+        body: { error: e instanceof Error ? e.message : 'Could not update employee salary' },
+      }
+    }
+    writeSalary = await computeEmployeeSalary({
+      employeeId: empId,
+      companyId,
+      month,
+      year,
+      additionalWork: extra_work_amount,
+      otherDeductions: other_deductions,
+      paidAmount: paid_amount,
+    })
+  }
+
+  const row = {
+    ...salaryToDbRow(writeSalary, { is_finalized }),
+    company_id: companyId,
+  }
+  const { error } = await getDb()
+    .from('monthly_salary')
+    .upsert(row, { onConflict: 'employee_id,month,year' })
+  if (error) {
+    const mapped = payrollWriteHttpError(error)
+    if (mapped) return { ok: false, ...mapped }
+    return { ok: false, status: 500, body: { error: error.message } }
+  }
+
+  const saved = await computeEmployeeSalary({
+    employeeId: empId,
+    companyId,
+    month,
+    year,
+    additionalWork: extra_work_amount,
+    otherDeductions: other_deductions,
+    paidAmount: paid_amount,
+  })
+  return { ok: true, salary: saved }
+}
 
 export const salaryRoutes: FastifyPluginAsync = async (app) => {
   app.addHook('preHandler', app.authenticateAdmin)
+
+  app.get('/api/admin/payroll/settings', {
+    preHandler: [app.requirePermission('salary:view')],
+  }, async (req, reply) => {
+    const companyId = req.admin!.company_id
+    if (!companyId) return reply.code(403).send({ error: 'Select a company first.' })
+    const salary_working_days = await loadCompanySalaryWorkingDays(companyId)
+    return { salary_working_days }
+  })
+
+  app.patch('/api/admin/payroll/settings', {
+    preHandler: [app.requirePermission('salary:edit')],
+  }, async (req, reply) => {
+    const companyId = req.admin!.company_id
+    if (!companyId) return reply.code(403).send({ error: 'Select a company first.' })
+    const schema = z.object({
+      salary_working_days: z.number().int().min(1).max(31),
+    })
+    const parsed = schema.safeParse(req.body)
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    const salary_working_days = normalizeSalaryWorkingDays(parsed.data.salary_working_days)
+    const { error } = await getDb()
+      .from('companies')
+      .update({ salary_working_days, updated_at: new Date().toISOString() })
+      .eq('id', companyId)
+    if (error) {
+      if (/salary_working_days|column/i.test(error.message)) {
+        return reply.code(503).send({ error: 'Payroll settings are not available on this database yet.' })
+      }
+      return reply.code(500).send({ error: error.message })
+    }
+    return { salary_working_days }
+  })
 
   app.get('/api/admin/salary', {
     preHandler: [app.requirePermission('salary:view')],
@@ -24,14 +334,12 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
     if (!scope.ok) return
 
     const db = getDb()
-    let empQuery = applyAdminCompanyEq(
-      db
-        .from('employees')
-        .select('id, emp_code, name, monthly_salary, warehouse_id, warehouses(id, code, name)')
-        .eq('is_active', true)
-        .order('emp_code'),
-      req.admin!,
-    )
+    const companyId = req.admin!.company_id
+    if (!companyId) return reply.code(403).send({ error: 'Select a company first.' })
+    let empQuery = db.from('employees')
+      .select('id, emp_code, name, monthly_salary, warehouse_id, warehouses(id, code, name)')
+      .eq('company_id', companyId).eq('is_active', true)
+      .order('emp_code')
     if (scope.filterIds?.length === 1) empQuery = empQuery.eq('warehouse_id', scope.filterIds[0])
     else if (scope.filterIds && scope.filterIds.length > 1) empQuery = empQuery.in('warehouse_id', scope.filterIds)
     const { data: employees, error } = await empQuery
@@ -39,7 +347,7 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
 
     const summaries = []
     for (const emp of employees ?? []) {
-      const salary = await computeEmployeeSalary({ employeeId: emp.id, month, year })
+      const salary = await computeEmployeeSalary({ employeeId: emp.id, companyId, month, year })
       const wh = emp.warehouses
       const warehouse = Array.isArray(wh) ? wh[0] : wh
       summaries.push({
@@ -74,12 +382,15 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
     if (!month || !year) return reply.code(400).send({ error: 'month and year required' })
 
     try {
-      const salary = await computeEmployeeSalary({ employeeId: empId, month, year })
-      const { data: advances } = await getDb()
+      const companyId = req.admin!.company_id
+      const salary = await computeEmployeeSalary({ employeeId: empId, companyId, month, year })
+      let advQ = getDb()
         .from('advance_payments')
         .select('*')
         .eq('employee_id', empId)
         .order('date', { ascending: false })
+      if (companyId) advQ = advQ.eq('company_id', companyId)
+      const { data: advances } = await advQ
       return { salary, advances: advances ?? [] }
     } catch (e) {
       return reply.code(404).send({ error: e instanceof Error ? e.message : 'Not found' })
@@ -92,37 +403,71 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
     const { empId } = req.params as { empId: string }
     const access = await assertEmployeeWarehouseAccess(req, reply, empId)
     if (!access.ok) return
-    const schema = z.object({
-      month: z.number().int().min(1).max(12),
-      year: z.number().int().min(2000),
-      extra_work_amount: z.number().min(0).default(0),
-      other_deductions: z.number().min(0).default(0),
-      paid_amount: z.number().min(0).default(0),
-    })
-    const parsed = schema.safeParse(req.body)
+    const parsed = saveSchema.safeParse(req.body)
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
 
-    const { month, year, extra_work_amount, other_deductions, paid_amount } = parsed.data
+    const companyId = req.admin!.company_id
+    if (!companyId || access.company_id !== companyId) return reply.code(403).send({ error: 'Company access required' })
 
     try {
-      const salary = await computeEmployeeSalary({
-        employeeId: empId,
-        month,
-        year,
-        additionalWork: extra_work_amount,
-        otherDeductions: other_deductions,
-        paidAmount: paid_amount,
-      })
-
-      const row = salaryToDbRow(salary)
-      const { error } = await getDb()
-        .from('monthly_salary')
-        .upsert(row, { onConflict: 'employee_id,month,year' })
-
-      if (error) return reply.code(500).send({ error: error.message })
-      return { success: true, salary }
+      const body = parsed.data
+      const result = await upsertPayroll({ empId, companyId, ...body })
+      if (!result.ok) return reply.code(result.status).send(result.body)
+      return { success: true, salary: result.salary }
     } catch (e) {
       return reply.code(400).send({ error: e instanceof Error ? e.message : 'Save failed' })
     }
+  })
+
+  app.post('/api/admin/salary/:empId/finalize', {
+    preHandler: [app.requirePermission('salary:edit')],
+  }, async (req, reply) => {
+    const { empId } = req.params as { empId: string }
+    const access = await assertEmployeeWarehouseAccess(req, reply, empId)
+    if (!access.ok) return
+    const parsed = saveSchema.safeParse(req.body)
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    const companyId = req.admin!.company_id
+    if (!companyId || access.company_id !== companyId) return reply.code(403).send({ error: 'Company access required' })
+    try {
+      const body = parsed.data
+      const result = await upsertPayroll({ empId, companyId, ...body, finalize: true })
+      if (!result.ok) return reply.code(result.status).send(result.body)
+      return { success: true, salary: result.salary }
+    } catch (e) {
+      return reply.code(400).send({ error: e instanceof Error ? e.message : 'Finalize failed' })
+    }
+  })
+
+  app.post('/api/admin/salary/:empId/unfinalize', {
+    preHandler: [app.requirePermission('salary:edit')],
+  }, async (req, reply) => {
+    const { empId } = req.params as { empId: string }
+    const access = await assertEmployeeWarehouseAccess(req, reply, empId)
+    if (!access.ok) return
+    const parsed = periodSchema.safeParse(req.body)
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    const companyId = req.admin!.company_id
+    if (!companyId || access.company_id !== companyId) return reply.code(403).send({ error: 'Company access required' })
+    const { month, year } = parsed.data
+    const existing = await loadPayrollMonthRow(companyId, empId, month, year)
+    if (!existing?.is_finalized) {
+      return reply.code(400).send({ error: 'Payroll is not finalized for this month.' })
+    }
+    const salary = await computeEmployeeSalary({ employeeId: empId, companyId, month, year })
+    const row = {
+      ...salaryToDbRow(salary, { is_finalized: false }),
+      company_id: companyId,
+    }
+    const { error } = await getDb()
+      .from('monthly_salary')
+      .upsert(row, { onConflict: 'employee_id,month,year' })
+    if (error) {
+      const mapped = payrollWriteHttpError(error)
+      if (mapped) return reply.code(mapped.status).send(mapped.body)
+      return reply.code(500).send({ error: error.message })
+    }
+    const refreshed = await computeEmployeeSalary({ employeeId: empId, companyId, month, year })
+    return { success: true, salary: refreshed }
   })
 }

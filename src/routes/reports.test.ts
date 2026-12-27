@@ -14,18 +14,22 @@ const employees = [
   { id: 'two', emp_code: 'E2', name: 'Second fixture', monthly_salary: 52000 },
 ]
 const settings = [{ code: 'P', label: 'Present', calc_type: 'present', fixed_amount: 0, multiplier: 1 }]
+const attendanceRows = employees.map(e => ({ employee_id: e.id, date: '2026-04-01', status: 'P' }))
 const rows: Record<string, unknown[]> = {
   employees,
   attendance_settings: settings,
-  attendance_records: employees.map(e => ({ employee_id: e.id, date: '2026-04-01', status: 'P' })),
+  attendance_records: attendanceRows,
   employee_bank_details: [],
   advance_payments: [{ employee_id: 'one', amount: 125, date: '2026-04-02' }],
 }
 const salaries = employees.map((employee, index) => calculateSalary({
-  employee, settings, records: [{ status: 'P' }], month: 4, year: 2026,
+  employee, settings, includeDayAmounts: true, records: [{ status: 'P' }], month: 4, year: 2026,
   advanceTotal: index === 0 ? 125 : 0, paidAmount: index === 0 ? 0 : 52000,
 }))
 const calculate = vi.mocked(computeEmployeeSalary)
+const readAttendancePage = vi.fn((from: number, to: number) => {
+  return { data: attendanceRows.slice(from, to + 1), error: null, count: attendanceRows.length }
+})
 const app = Fastify()
 app.decorate('authenticateAdmin', async (req) => {
   req.admin = {
@@ -38,12 +42,17 @@ app.register(reportRoutes)
 afterAll(() => app.close())
 
 beforeEach(() => {
+  readAttendancePage.mockClear()
   calculate.mockReset().mockImplementation(async ({ employeeId }) =>
     salaries.find(s => s.employee.id === employeeId)!)
   vi.mocked(getDb).mockReturnValue({
     from(table: string) {
       const query = {
         select: () => query, eq: () => query, order: () => query,
+        range: (from: number, to: number) => {
+          if (table !== 'attendance_records') throw new Error('Unexpected paged table')
+          return readAttendancePage(from, to)
+        },
         maybeSingle: async () => ({ data: { code: 'S', name: 'Site' }, error: null }),
         data: rows[table], error: null,
       }
@@ -86,6 +95,18 @@ describe.each(['salary', 'attendance', 'full', 'amounts'])('%s export', type => 
   })
 })
 
+it('does not export or calculate payroll when a short attendance page is followed by a gap', async () => {
+  readAttendancePage
+    .mockReturnValueOnce({ data: attendanceRows.slice(0, 1), error: null, count: 2 })
+    .mockReturnValueOnce({ data: [], error: null, count: 2 })
+  const res = await request('full')
+  expect(readAttendancePage.mock.calls.map(([from]) => from)).toEqual([0, 1])
+  expect(res.statusCode).toBe(500)
+  expect(res.headers['content-disposition']).toBeUndefined()
+  expect(res.json()).toEqual({ error: 'Unable to prepare the report. Please retry.' })
+  expect(calculate).not.toHaveBeenCalled()
+})
+
 it('keeps the warehouse guard ahead of salary calculations', async () => {
   const res = await app.inject('/api/admin/reports?month=4&year=2026&type=salary&warehouse_id=other')
   expect(res.statusCode).toBe(403)
@@ -108,6 +129,11 @@ it('does not derive a replacement daily rate for an incomplete calculation', asy
   await expectFailure('amounts')
 })
 
+it('stops when a daily amount is missing for the second employee', async () => {
+  calculate.mockResolvedValueOnce(salaries[0]).mockResolvedValueOnce({ ...salaries[1], typeBreakdown: [] })
+  await expectFailure('amounts')
+})
+
 it('preserves sheet order, calculated amounts and genuine zeros', async () => {
   const wb = await workbook('full')
   expect(wb.worksheets.map(s => s.name)).toEqual([
@@ -123,7 +149,9 @@ it('preserves sheet order, calculated amounts and genuine zeros', async () => {
 })
 
 it('uses the supplied daily rate even when it is zero', async () => {
-  calculate.mockResolvedValueOnce({ ...salaries[0], perDay: 0 })
+  calculate.mockResolvedValueOnce(calculateSalary({
+    employee: { ...employees[0], monthly_salary: 0 }, settings, includeDayAmounts: true, records: [{ status: 'P' }],
+  }))
   const ws = (await workbook('amounts')).getWorksheet('Day Amounts')!
   expect(ws.getCell('D5').value).toBe(0)
   expect(ws.getCell('E5').value).toBe(0)
