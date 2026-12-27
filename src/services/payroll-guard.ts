@@ -3,6 +3,7 @@ import { getDb } from '../db/supabase.js'
 export type PayrollMonthRow = {
   is_finalized: boolean
   updated_at: string | null
+  paid_amount?: number | null
 }
 
 export async function loadPayrollMonthRow(
@@ -13,7 +14,7 @@ export async function loadPayrollMonthRow(
 ): Promise<PayrollMonthRow | null> {
   const { data, error } = await getDb()
     .from('monthly_salary')
-    .select('is_finalized, updated_at')
+    .select('is_finalized, updated_at, paid_amount')
     .eq('company_id', companyId)
     .eq('employee_id', employeeId)
     .eq('month', month)
@@ -24,6 +25,7 @@ export async function loadPayrollMonthRow(
   return {
     is_finalized: !!data.is_finalized,
     updated_at: (data.updated_at as string | null) ?? null,
+    paid_amount: data.paid_amount == null ? null : Number(data.paid_amount),
   }
 }
 

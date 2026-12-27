@@ -22,6 +22,9 @@ import {
   loadCompanySalaryWorkingDays,
   salaryToDbRow,
 } from '../services/salary.js'
+import { clearPayslipSnapshot, persistPayslipSnapshotOnFinalize } from '../services/payslip.js'
+import { notifyEmployee } from '../services/notifications.js'
+import { adminActor, writeAuditLog } from '../services/audit-log.js'
 
 const periodSchema = z.object({
   month: z.number().int().min(1).max(12),
@@ -42,6 +45,104 @@ const saveSchema = periodSchema.extend({
 type PayrollWriteResult =
   | { ok: true; salary: Awaited<ReturnType<typeof computeEmployeeSalary>> }
   | { ok: false; status: number; body: Record<string, unknown> }
+
+async function onPayrollFinalized(opts: {
+  companyId: string
+  empId: string
+  month: number
+  year: number
+  salary: Awaited<ReturnType<typeof computeEmployeeSalary>>
+  actorUserId?: string | null
+}) {
+  try {
+    await persistPayslipSnapshotOnFinalize({
+      companyId: opts.companyId,
+      employeeId: opts.empId,
+      month: opts.month,
+      year: opts.year,
+      salary: opts.salary,
+    })
+  } catch {
+    // snapshot optional if migration pending
+  }
+  const label = `${opts.month}/${opts.year}`
+  await notifyEmployee({
+    companyId: opts.companyId,
+    employeeId: opts.empId,
+    type: 'payroll_finalized',
+    title: 'Salary finalized',
+    body: `Your payslip for ${label} is ready to download.`,
+    push: true,
+    payload: { month: opts.month, year: opts.year },
+  }).catch(() => undefined)
+  await writeAuditLog({
+    companyId: opts.companyId,
+    category: 'payroll',
+    action: 'finalize',
+    entityType: 'monthly_salary',
+    entityId: opts.empId,
+    actorUserId: opts.actorUserId ?? null,
+    metadata: { month: opts.month, year: opts.year, payable: opts.salary.payableAmount },
+  }).catch(() => undefined)
+}
+
+async function auditPayrollSave(opts: {
+  companyId: string
+  empId: string
+  month: number
+  year: number
+  actorUserId?: string | null
+  actorLabel?: string | null
+  existing: Awaited<ReturnType<typeof loadPayrollMonthRow>>
+  paid_amount: number
+  extra_work_amount: number
+  other_deductions: number
+  employee_monthly_salary?: number
+  needsSalaryPatch: boolean
+}) {
+  const actor = { actorUserId: opts.actorUserId ?? null, actorLabel: opts.actorLabel ?? null }
+  await writeAuditLog({
+    companyId: opts.companyId,
+    category: 'payroll',
+    action: 'save',
+    entityType: 'monthly_salary',
+    entityId: opts.empId,
+    ...actor,
+    metadata: {
+      month: opts.month,
+      year: opts.year,
+      extra_work_amount: opts.extra_work_amount,
+      other_deductions: opts.other_deductions,
+      paid_amount: opts.paid_amount,
+    },
+  }).catch(() => undefined)
+  const prevPaid = Number(opts.existing?.paid_amount ?? 0)
+  if (Math.abs(prevPaid - opts.paid_amount) > 0.001) {
+    await writeAuditLog({
+      companyId: opts.companyId,
+      category: 'salary_payment',
+      action: 'paid_amount_update',
+      entityType: 'monthly_salary',
+      entityId: opts.empId,
+      ...actor,
+      oldValues: { paid_amount: prevPaid },
+      newValues: { paid_amount: opts.paid_amount },
+      metadata: { month: opts.month, year: opts.year },
+    }).catch(() => undefined)
+  }
+  if (opts.needsSalaryPatch && opts.employee_monthly_salary != null) {
+    await writeAuditLog({
+      companyId: opts.companyId,
+      category: 'payroll',
+      action: 'base_salary_override',
+      entityType: 'employee',
+      entityId: opts.empId,
+      ...actor,
+      newValues: { monthly_salary: opts.employee_monthly_salary },
+      metadata: { month: opts.month, year: opts.year },
+    }).catch(() => undefined)
+  }
+}
 
 function payrollRpcRowPayload(row: ReturnType<typeof salaryToDbRow>): Record<string, unknown> {
   const { employee_id: _e, month: _m, year: _y, updated_at: _u, ...rest } = row
@@ -120,6 +221,8 @@ async function upsertPayroll(opts: {
   expected_employee_monthly_salary?: number | null
   employee_monthly_salary?: number
   finalize?: boolean
+  actorUserId?: string | null
+  actorLabel?: string | null
 }): Promise<PayrollWriteResult> {
   const {
     empId, companyId, month, year,
@@ -130,6 +233,8 @@ async function upsertPayroll(opts: {
     expected_employee_monthly_salary,
     employee_monthly_salary,
     finalize,
+    actorUserId,
+    actorLabel,
   } = opts
 
   const existing = await loadPayrollMonthRow(companyId, empId, month, year)
@@ -235,6 +340,14 @@ async function upsertPayroll(opts: {
       otherDeductions: other_deductions,
       paidAmount: paid_amount,
     })
+    if (finalize) {
+      await onPayrollFinalized({ companyId, empId, month, year, salary: saved, actorUserId })
+    } else {
+      await auditPayrollSave({
+        companyId, empId, month, year, actorUserId, actorLabel, existing,
+        paid_amount, extra_work_amount, other_deductions, employee_monthly_salary, needsSalaryPatch,
+      })
+    }
     return { ok: true, salary: saved }
   }
 
@@ -297,6 +410,14 @@ async function upsertPayroll(opts: {
     otherDeductions: other_deductions,
     paidAmount: paid_amount,
   })
+  if (finalize) {
+    await onPayrollFinalized({ companyId, empId, month, year, salary: saved, actorUserId })
+  } else {
+    await auditPayrollSave({
+      companyId, empId, month, year, actorUserId, actorLabel, existing,
+      paid_amount, extra_work_amount, other_deductions, employee_monthly_salary, needsSalaryPatch,
+    })
+  }
   return { ok: true, salary: saved }
 }
 
@@ -323,6 +444,7 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
     const parsed = schema.safeParse(req.body)
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
     const salary_working_days = normalizeSalaryWorkingDays(parsed.data.salary_working_days)
+    const { data: before } = await getDb().from('companies').select('salary_working_days').eq('id', companyId).maybeSingle()
     const { error } = await getDb()
       .from('companies')
       .update({ salary_working_days, updated_at: new Date().toISOString() })
@@ -333,6 +455,15 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
       }
       return reply.code(500).send({ error: error.message })
     }
+    const actor = adminActor(req)
+    await writeAuditLog({
+      companyId,
+      category: 'company_settings',
+      action: 'payroll_divisor_update',
+      ...actor,
+      oldValues: { salary_working_days: before?.salary_working_days },
+      newValues: { salary_working_days },
+    }).catch(() => undefined)
     return { salary_working_days }
   })
 
@@ -430,7 +561,8 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
 
     try {
       const body = parsed.data
-      const result = await upsertPayroll({ empId, companyId, ...body })
+      const actor = adminActor(req)
+      const result = await upsertPayroll({ empId, companyId, ...body, ...actor })
       if (!result.ok) return reply.code(result.status).send(result.body)
       return { success: true, salary: result.salary }
     } catch (e) {
@@ -450,7 +582,8 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
     if (!companyId || access.company_id !== companyId) return reply.code(403).send({ error: 'Company access required' })
     try {
       const body = parsed.data
-      const result = await upsertPayroll({ empId, companyId, ...body, finalize: true })
+      const actor = adminActor(req)
+      const result = await upsertPayroll({ empId, companyId, ...body, finalize: true, ...actor })
       if (!result.ok) return reply.code(result.status).send(result.body)
       return { success: true, salary: result.salary }
     } catch (e) {
@@ -486,6 +619,18 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
       if (mapped) return reply.code(mapped.status).send(mapped.body)
       return reply.code(500).send({ error: error.message })
     }
+    await clearPayslipSnapshot(companyId, empId, month, year).catch(() => undefined)
+    const actor = adminActor(req)
+    await writeAuditLog({
+      companyId,
+      category: 'payroll',
+      action: 'reopen',
+      entityType: 'monthly_salary',
+      entityId: empId,
+      actorUserId: actor.actorUserId,
+      actorLabel: actor.actorLabel,
+      metadata: { month, year },
+    }).catch(() => undefined)
     const refreshed = await computeEmployeeSalary({ employeeId: empId, companyId, month, year })
     return { success: true, salary: refreshed }
   })

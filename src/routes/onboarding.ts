@@ -11,6 +11,12 @@ export const onboardingRoutes: FastifyPluginAsync = async (app) => {
       company_name: z.string().min(1).max(120),
       site_name: z.string().min(1).max(80),
       code: z.string().min(1).max(12),
+      weekly_off_weekday: z.number().int().min(0).max(6).optional(),
+      salary_working_days: z.number().int().min(1).max(31).optional(),
+      timezone: z.string().min(1).max(64).optional(),
+      seed_india_holidays: z.boolean().optional(),
+      self_attendance_enabled: z.boolean().optional(),
+      check_in_enabled: z.boolean().optional(),
     }).safeParse(req.body)
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
 
@@ -21,6 +27,12 @@ export const onboardingRoutes: FastifyPluginAsync = async (app) => {
       companyName: parsed.data.company_name,
       siteName: parsed.data.site_name,
       code: parsed.data.code,
+      weeklyOffWeekday: parsed.data.weekly_off_weekday,
+      salaryWorkingDays: parsed.data.salary_working_days,
+      timezone: parsed.data.timezone,
+      seedIndiaHolidays: parsed.data.seed_india_holidays,
+      selfAttendanceEnabled: parsed.data.self_attendance_enabled,
+      checkInEnabled: parsed.data.check_in_enabled,
     })
     if (!result.ok) {
       return reply.code(result.status).send({ error: result.error })

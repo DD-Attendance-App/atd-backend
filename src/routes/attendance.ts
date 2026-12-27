@@ -8,6 +8,7 @@ import {
   applyAdminCompanyEq,
   canAccessAllWarehouses,
 } from '../lib/warehouse-scope.js'
+import { adminActor, writeAuditLog } from '../services/audit-log.js'
 
 export const attendanceRoutes: FastifyPluginAsync = async (app) => {
   app.addHook('preHandler', app.authenticateAdmin)
@@ -145,6 +146,18 @@ export const attendanceRoutes: FastifyPluginAsync = async (app) => {
       .single()
 
     if (error) return reply.code(400).send({ error: error.message })
+    if (scope.companyId) {
+      const actor = adminActor(req)
+      await writeAuditLog({
+        companyId: scope.companyId,
+        category: 'company_settings',
+        action: 'attendance_type_create',
+        entityType: 'attendance_settings',
+        entityId: data.id as string,
+        ...actor,
+        newValues: { code: data.code, calc_type: data.calc_type },
+      }).catch(() => undefined)
+    }
     return { setting: data }
   })
 
@@ -173,6 +186,18 @@ export const attendanceRoutes: FastifyPluginAsync = async (app) => {
 
     if (error) return reply.code(400).send({ error: error.message })
     if (!data) return reply.code(404).send({ error: 'Not found' })
+    if (scope.companyId) {
+      const actor = adminActor(req)
+      await writeAuditLog({
+        companyId: scope.companyId,
+        category: 'company_settings',
+        action: 'attendance_type_update',
+        entityType: 'attendance_settings',
+        entityId: id,
+        ...actor,
+        newValues: parsed.data as Record<string, unknown>,
+      }).catch(() => undefined)
+    }
     return { setting: data }
   })
 
@@ -183,7 +208,7 @@ export const attendanceRoutes: FastifyPluginAsync = async (app) => {
     if (!scope.ok) return
     const { id } = req.params as { id: string }
     const db = getDb()
-    let existingQ = db.from('attendance_settings').select('is_system, company_id').eq('id', id)
+    let existingQ = db.from('attendance_settings').select('is_system, company_id, code').eq('id', id)
     if (!scope.legacy && scope.companyId) existingQ = existingQ.eq('company_id', scope.companyId)
     const { data: existing } = await existingQ.maybeSingle()
     if (!existing) return reply.code(404).send({ error: 'Not found' })
@@ -193,6 +218,18 @@ export const attendanceRoutes: FastifyPluginAsync = async (app) => {
     if (!scope.legacy && scope.companyId) del = del.eq('company_id', scope.companyId)
     const { error } = await del
     if (error) return reply.code(400).send({ error: error.message })
+    if (scope.companyId) {
+      const actor = adminActor(req)
+      await writeAuditLog({
+        companyId: scope.companyId,
+        category: 'company_settings',
+        action: 'attendance_type_delete',
+        entityType: 'attendance_settings',
+        entityId: id,
+        ...actor,
+        metadata: { code: existing.code },
+      }).catch(() => undefined)
+    }
     return { ok: true }
   })
 }

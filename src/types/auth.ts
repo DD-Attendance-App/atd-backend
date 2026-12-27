@@ -21,6 +21,8 @@ export type EmployeeUser = {
   emp_code: string
   name: string
   role: 'employee'
+  company_id?: string | null
+  warehouse_id?: string | null
 }
 
 declare module 'fastify' {

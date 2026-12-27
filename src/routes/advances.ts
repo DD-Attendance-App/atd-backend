@@ -4,6 +4,7 @@ import { getDb } from '../db/supabase.js'
 import { applyAdminCompanyEq, assertEmployeeWarehouseAccess } from '../lib/warehouse-scope.js'
 import { payrollWriteHttpError } from '../lib/payroll-conflict.js'
 import { loadPayrollMonthRow } from '../services/payroll-guard.js'
+import { adminActor, writeAuditLog } from '../services/audit-log.js'
 
 export const advanceRoutes: FastifyPluginAsync = async (app) => {
   app.addHook('preHandler', app.authenticateAdmin)
@@ -87,6 +88,17 @@ export const advanceRoutes: FastifyPluginAsync = async (app) => {
       if (mapped) return reply.code(mapped.status).send(mapped.body)
       return reply.code(400).send({ error: error.message })
     }
+    const actor = adminActor(req)
+    await writeAuditLog({
+      companyId,
+      category: 'salary_payment',
+      action: 'advance_create',
+      entityType: 'advance_payment',
+      entityId: data.id as string,
+      ...actor,
+      newValues: { amount: parsed.data.amount, deduct_month: parsed.data.deduct_month, deduct_year: parsed.data.deduct_year },
+      metadata: { employee_id: parsed.data.employee_id },
+    }).catch(() => undefined)
     return { advance: data }
   })
 
@@ -124,6 +136,16 @@ export const advanceRoutes: FastifyPluginAsync = async (app) => {
       if (mapped) return reply.code(mapped.status).send(mapped.body)
       return reply.code(400).send({ error: error.message })
     }
+    const actor = adminActor(req)
+    await writeAuditLog({
+      companyId: companyId ?? adv.company_id,
+      category: 'salary_payment',
+      action: 'advance_delete',
+      entityType: 'advance_payment',
+      entityId: id,
+      ...actor,
+      metadata: { employee_id: adv.employee_id },
+    }).catch(() => undefined)
     return { ok: true }
   })
 }

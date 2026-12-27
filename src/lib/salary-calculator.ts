@@ -52,10 +52,20 @@ export interface SalaryCalculation {
   payrollPreviewFingerprint?: string
 }
 
+export type PayrollOtIntegration = {
+  mode: 'legacy_status' | 'hours_on_record' | 'hours_bonus'
+  hourlyRate: number
+  /** ISO dates with hour-based OT — status ot_fixed must not also pay on these days. */
+  hourOtDates: Set<string>
+  /** Approved hours from overtime_entries when mode is hours_bonus. */
+  approvedOtHours?: number
+}
+
 export type CalculateSalaryInput = {
   employee: SalaryEmployee
-  records: { status: string }[]
+  records: { status: string; date?: string; ot_hours?: number | null }[]
   settings: AttendanceTypeSetting[]
+  payrollOt?: PayrollOtIntegration
   overrides?: EmployeeOverride[]
   includeDayAmounts?: boolean
   advanceTotal?: number
@@ -106,7 +116,15 @@ export function calculateSalary(input: CalculateSalaryInput): SalaryCalculation 
   }
 
   const countMap: Record<string, number> = {}
+  const payrollOt = input.payrollOt
   for (const r of records) {
+    const setting = settings.find(s => s.code === r.status)
+    if (payrollOt && payrollOt.mode !== 'legacy_status' && setting && r.date
+      && payrollOt.hourOtDates.has(r.date)
+      && (setting.calc_type === 'ot_fixed' || setting.calc_type === 'per_day_multiply')) {
+      countMap.P = (countMap.P ?? 0) + 1
+      continue
+    }
     countMap[r.status] = (countMap[r.status] ?? 0) + 1
   }
 
@@ -174,6 +192,20 @@ export function calculateSalary(input: CalculateSalaryInput): SalaryCalculation 
   const extraDays = typeBreakdown
     .filter(t => t.amount > 0)
     .reduce((s, t) => s + t.count, 0)
+
+  let hourOtBonus = 0
+  if (payrollOt && payrollOt.mode !== 'legacy_status' && payrollOt.hourlyRate > 0) {
+    if (payrollOt.mode === 'hours_bonus' && payrollOt.approvedOtHours != null) {
+      hourOtBonus = payrollOt.approvedOtHours * payrollOt.hourlyRate
+    } else if (payrollOt.mode === 'hours_on_record') {
+      const hrs = records.reduce((s, r) => s + (r.date && payrollOt.hourOtDates.has(r.date) ? Number(r.ot_hours ?? 0) : 0), 0)
+      hourOtBonus = hrs * payrollOt.hourlyRate
+    }
+    if (hourOtBonus > 0) {
+      bonusTotal += hourOtBonus
+      typeBreakdown.push({ code: 'WF_OT_HRS', count: 1, amount: hourOtBonus })
+    }
+  }
 
   const grossEarning = Math.max(
     0,

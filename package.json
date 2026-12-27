@@ -10,6 +10,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:integration": "node tests/integration/run-integration.mjs",
+    "test:phase1": "node tests/integration/phase1/run-v10-v11-validation.mjs",
+    "test:phase2": "node tests/integration/phase2/run-v12-validation.mjs",
+    "test:phase3": "node tests/integration/phase3/run-v13-validation.mjs",
     "lint": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
@@ -17,17 +20,22 @@
     "@fastify/multipart": "^10.1.9",
     "@fastify/rate-limit": "^10.2.2",
     "@supabase/supabase-js": "^2.105.1",
+    "archiver": "^8.0.0",
     "bcryptjs": "^3.0.3",
     "dotenv": "^16.5.0",
     "exceljs": "^4.4.0",
     "fastify": "^5.3.3",
     "fastify-plugin": "^6.0.1",
+    "firebase-admin": "^14.7.0",
     "jose": "^6.0.11",
+    "pdfkit": "^0.21.0",
     "zod": "^3.25.28"
   },
   "devDependencies": {
+    "@types/archiver": "^8.0.0",
     "@types/bcryptjs": "^2.4.6",
     "@types/node": "^22.15.21",
+    "@types/pdfkit": "^0.17.7",
     "pg": "^8.23.1",
     "tsx": "^4.19.4",
     "typescript": "^5.8.3",

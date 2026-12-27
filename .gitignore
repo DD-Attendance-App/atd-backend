@@ -3,6 +3,12 @@ dist
 .env
 .env.*
 !.env.example
+
+# Firebase Admin / FCM credentials (never commit)
+google-services.json
+*firebase*adminsdk*.json
+*service*account*.json
+*-firebase-*.json
 .local-qa/
 *.log
 .DS_Store

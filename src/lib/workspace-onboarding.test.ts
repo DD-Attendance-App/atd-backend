@@ -157,7 +157,13 @@ function createLegacyHybridDb(state: {
     return api
   }
 
-  return { from: chain }
+  return {
+    from: chain,
+    rpc: () => Promise.resolve({
+      data: { inserted_types: 0, inserted_weekly_offs: 0, inserted_holidays: 0 },
+      error: null,
+    }),
+  }
 }
 
 describe('createOrReuseWorkspace legacy schema', () => {

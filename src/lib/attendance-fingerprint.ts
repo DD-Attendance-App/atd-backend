@@ -1,6 +1,7 @@
 export type AttendanceFingerprintRow = {
   date?: string | null
   status: string
+  ot_hours?: number | string | null
   updated_at?: string | null
   revision?: string | null
 }
@@ -15,6 +16,6 @@ export function buildAttendanceFingerprint(records: AttendanceFingerprintRow[]):
       if (da !== db) return da.localeCompare(db)
       return a.status.localeCompare(b.status)
     })
-    .map(r => `${r.date ?? ''}:${r.status}:${r.revision ?? r.updated_at ?? ''}`)
+    .map(r => `${r.date ?? ''}:${r.status}:${r.ot_hours ?? ''}:${r.revision ?? r.updated_at ?? ''}`)
     .join('|')
 }

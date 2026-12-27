@@ -46,6 +46,30 @@ export function buildOverridesFingerprint(rows: OverrideFingerprintRow[]): strin
     .join('|')
 }
 
+export type OvertimeFingerprintRow = {
+  work_date: string
+  hours: number | string
+  status: string
+  reviewed_at?: string | null
+  updated_at?: string | null
+}
+
+export function buildOvertimeFingerprint(rows: OvertimeFingerprintRow[]): string {
+  return rows
+    .slice()
+    .sort((a, b) => a.work_date.localeCompare(b.work_date))
+    .map(r => `${r.work_date}:${Number(r.hours)}:${r.status}:${r.reviewed_at ?? r.updated_at ?? ''}`)
+    .join('|')
+}
+
+export function buildWorkforcePolicyFingerprint(parts: {
+  effectiveFrom: string | null
+  overtimePayrollMode: string
+  overtimeHourlyRate: number | null
+}): string {
+  return `wf:${parts.effectiveFrom ?? ''}:${parts.overtimePayrollMode}:${parts.overtimeHourlyRate ?? ''}`
+}
+
 export function buildPayrollPreviewFingerprint(parts: {
   attendance: AttendanceFingerprintRow[]
   advances: AdvanceFingerprintRow[]
@@ -53,16 +77,24 @@ export function buildPayrollPreviewFingerprint(parts: {
   overrides: OverrideFingerprintRow[]
   salaryWorkingDays: number
   employeeMonthlySalary: number
+  overtime?: OvertimeFingerprintRow[]
+  workforcePolicy?: { effectiveFrom: string | null; overtimePayrollMode: string; overtimeHourlyRate: number | null }
 }): string {
   const attendance = buildAttendanceFingerprint(parts.attendance)
   const advances = buildAdvanceFingerprint(parts.advances)
   const settings = buildSettingsFingerprint(parts.settings)
   const overrides = buildOverridesFingerprint(parts.overrides)
+  const ot = buildOvertimeFingerprint(parts.overtime ?? [])
+  const wf = parts.workforcePolicy
+    ? buildWorkforcePolicyFingerprint(parts.workforcePolicy)
+    : 'wf:legacy'
   return [
     `att:${attendance}`,
     `adv:${advances}`,
     `set:${settings}`,
     `ovr:${overrides}`,
+    `ot:${ot}`,
+    wf,
     `div:${parts.salaryWorkingDays}`,
     `sal:${parts.employeeMonthlySalary}`,
   ].join('||')

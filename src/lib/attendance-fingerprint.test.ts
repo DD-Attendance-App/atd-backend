@@ -12,7 +12,7 @@ describe('buildAttendanceFingerprint', () => {
       { date: '2026-04-02', status: 'P', revision: 'b' },
     ])
     expect(a).toBe(b)
-    expect(a).toContain('2026-04-01:A:t1')
+    expect(a).toContain('2026-04-01:A::t1')
   })
 
   it('changes when attendance status changes', () => {

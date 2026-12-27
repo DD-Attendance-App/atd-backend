@@ -3,6 +3,7 @@ import { buildAttendanceFingerprint } from '../lib/attendance-fingerprint.js'
 import { buildPayrollPreviewFingerprint } from '../lib/payroll-preview-fingerprint.js'
 import { calculateSalary, type SalaryCalculation } from '../lib/salary-calculator.js'
 import { normalizeSalaryWorkingDays } from '../lib/salary-divisor.js'
+import { loadWorkforcePolicy } from './workforce-policy.js'
 
 type SalaryOptions = {
   employeeId: string
@@ -37,7 +38,7 @@ async function readSalaryInputs(opts: SalaryOptions) {
     || (opts.companyId !== undefined && opts.companyId !== companyId)) return null
 
   const inputs = await Promise.all([
-    db.from('attendance_records').select('date, status, updated_at').eq('company_id', companyId)
+    db.from('attendance_records').select('date, status, ot_hours, revision, updated_at').eq('company_id', companyId)
       .eq('employee_id', opts.employeeId).eq('month', opts.month).eq('year', opts.year),
     // Hosted advance_payments has created_at only (no updated_at). Selecting a missing
     // column makes PostgREST fail the whole salary/dashboard load path.
@@ -73,6 +74,21 @@ async function readSalaryInputs(opts: SalaryOptions) {
     || attendance.some(r => !codes.has(r.status))) return null
 
   const workingDays = normalizeSalaryWorkingDays(company?.salary_working_days)
+  const monthStart = `${opts.year}-${String(opts.month).padStart(2, '0')}-01`
+  const monthEnd = new Date(Date.UTC(opts.year, opts.month, 0)).toISOString().slice(0, 10)
+  const wfPolicy = await loadWorkforcePolicy(companyId, monthStart).catch(() => null)
+
+  let overtimeRows: Array<{ work_date: string; hours: number; status: string; reviewed_at?: string | null }> = []
+  if (wfPolicy?.workforce_management_enabled && wfPolicy.overtime_workflow_enabled) {
+    const { data: ot } = await db.from('overtime_entries')
+      .select('work_date, hours, status, reviewed_at')
+      .eq('company_id', companyId)
+      .eq('employee_id', opts.employeeId)
+      .gte('work_date', monthStart)
+      .lte('work_date', monthEnd)
+    overtimeRows = (ot ?? []) as typeof overtimeRows
+  }
+
   const attendanceFingerprint = buildAttendanceFingerprint(attendance)
   const payrollPreviewFingerprint = buildPayrollPreviewFingerprint({
     attendance,
@@ -81,6 +97,12 @@ async function readSalaryInputs(opts: SalaryOptions) {
     overrides,
     salaryWorkingDays: workingDays,
     employeeMonthlySalary: Number(employee.monthly_salary),
+    overtime: overtimeRows,
+    workforcePolicy: wfPolicy?.workforce_management_enabled ? {
+      effectiveFrom: wfPolicy.effective_from,
+      overtimePayrollMode: wfPolicy.overtime_payroll_mode,
+      overtimeHourlyRate: wfPolicy.overtime_hourly_rate,
+    } : undefined,
   })
 
   return {
@@ -94,6 +116,8 @@ async function readSalaryInputs(opts: SalaryOptions) {
     overrides,
     saved,
     workingDays,
+    wfPolicy,
+    overtimeRows,
   }
 }
 
@@ -134,11 +158,32 @@ export async function computeEmployeeSalary(opts: SalaryOptions): Promise<Salary
   if (!inputs) throw new Error('Unable to load salary data. Please retry.')
   const {
     employee, attendance, advances, settings, overrides, saved, workingDays,
-    attendanceFingerprint, payrollPreviewFingerprint,
+    attendanceFingerprint, payrollPreviewFingerprint, wfPolicy, overtimeRows,
   } = inputs
   const advanceTotal = advances.reduce((s, a) => s + Number(a.amount), 0)
 
   const monthlySalary = opts.monthlySalaryOverride ?? Number(employee.monthly_salary)
+
+  const hourOtDates = new Set<string>()
+  const approvedHours = (overtimeRows ?? [])
+    .filter(r => r.status === 'approved')
+    .reduce((s, r) => {
+      hourOtDates.add(r.work_date)
+      return s + Number(r.hours ?? 0)
+    }, 0)
+
+  const payrollOt = wfPolicy?.workforce_management_enabled
+    && wfPolicy.overtime_workflow_enabled
+    && wfPolicy.overtime_payroll_mode !== 'legacy_status'
+    && (wfPolicy.overtime_hourly_rate ?? 0) > 0
+    ? {
+        mode: wfPolicy.overtime_payroll_mode,
+        hourlyRate: wfPolicy.overtime_hourly_rate!,
+        hourOtDates,
+        approvedOtHours: approvedHours,
+      }
+    : undefined
+
   const live = calculateSalary({
     employee: {
       id: employee.id,
@@ -147,6 +192,7 @@ export async function computeEmployeeSalary(opts: SalaryOptions): Promise<Salary
       monthly_salary: monthlySalary,
     },
     records: attendance,
+    payrollOt,
     includeDayAmounts: opts.includeDayAmounts,
     settings: settings.map(s => ({
       code: s.code,
@@ -169,6 +215,7 @@ export async function computeEmployeeSalary(opts: SalaryOptions): Promise<Salary
     isFinalized: !!saved?.is_finalized,
     savedAt: (saved?.updated_at as string | null) ?? null,
   })
+
   return applyFinalizedSnapshot({
     ...live,
     attendanceFingerprint,

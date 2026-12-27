@@ -137,12 +137,15 @@ export const authPlugin = fp(async (app) => {
       const db = getDb()
       const { data: emp, error } = await db
         .from('employees')
-        .select('id, emp_code, name, is_active')
+        .select('id, emp_code, name, is_active, company_id, warehouse_id, exit_date, last_working_day')
         .eq('id', payload.emp_id)
         .maybeSingle()
 
       if (error) return reply.code(500).send({ error: error.message })
-      if (!emp || !emp.is_active) {
+      const today = new Date().toISOString().slice(0, 10)
+      const lwd = (emp?.last_working_day as string | null) ?? (emp?.exit_date as string | null)
+      const portalOpen = emp?.is_active || (lwd != null && today <= lwd)
+      if (!emp || !portalOpen) {
         return reply.code(403).send({ error: 'Employee inactive or not found' })
       }
 
@@ -151,6 +154,8 @@ export const authPlugin = fp(async (app) => {
         emp_code: emp.emp_code,
         name: emp.name,
         role: 'employee',
+        company_id: (emp as { company_id?: string | null }).company_id ?? null,
+        warehouse_id: (emp as { warehouse_id?: string | null }).warehouse_id ?? null,
       }
     } catch {
       return reply.code(401).send({ error: 'Invalid employee token' })

@@ -44,6 +44,18 @@ const envSchema = z.object({
     .string()
     .default('false')
     .transform(v => /^(1|true|yes)$/i.test(v.trim())),
+  /** Firebase Admin service account JSON (preferred on Render). */
+  FIREBASE_SERVICE_ACCOUNT_JSON: z.string().optional(),
+  /** Or path to service-account JSON file (local/dev). */
+  FIREBASE_SERVICE_ACCOUNT_PATH: z.string().optional(),
+  /** In-process scheduler tick (Render web service). */
+  SCHEDULER_ENABLED: z
+    .string()
+    .default('true')
+    .transform(v => /^(1|true|yes)$/i.test(v.trim())),
+  SCHEDULER_INTERVAL_MS: z.coerce.number().int().min(15_000).max(900_000).default(60_000),
+  /** Shared secret for Render Cron → POST /api/internal/scheduler/tick */
+  SCHEDULER_CRON_SECRET: z.string().optional(),
 })
 
 const parsed = envSchema.safeParse(process.env)

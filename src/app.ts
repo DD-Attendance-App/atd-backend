@@ -20,6 +20,10 @@ import { expenseRoutes } from './routes/expenses.js'
 import { onboardingRoutes } from './routes/onboarding.js'
 import { platformRoutes } from './routes/platform.js'
 import { workspaceRoutes } from './routes/workspaces.js'
+import { attendanceAutomationRoutes } from './routes/attendance-automation.js'
+import { schedulerRoutes } from './routes/scheduler.js'
+import { workforceRoutes } from './routes/workforce.js'
+import { payrollAdminRoutes } from './routes/payroll-admin.js'
 
 export async function buildApp() {
   const app = Fastify({
@@ -49,7 +53,11 @@ export async function buildApp() {
   await app.register(teamRoutes)
   await app.register(employeeRoutes)
   await app.register(attendanceRoutes)
+  await app.register(attendanceAutomationRoutes)
+  await app.register(schedulerRoutes)
+  await app.register(workforceRoutes)
   await app.register(salaryRoutes)
+  await app.register(payrollAdminRoutes)
   await app.register(advanceRoutes)
   await app.register(requestRoutes)
   await app.register(employeeHistoryRoutes)

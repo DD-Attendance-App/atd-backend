@@ -4,6 +4,7 @@ import { getDb } from '../db/supabase.js'
 import { loadCompanySalaryWorkingDays } from '../services/salary.js'
 import { hashPin, isValidPinFormat } from '../lib/pin.js'
 import { assertEmployeeWarehouseAccess, assertWarehouseAccess, resolveWarehouseFilter } from '../lib/warehouse-scope.js'
+import { adminActor, writeAuditLog } from '../services/audit-log.js'
 
 const ARCHIVE_REASONS = ['long_leave', 'exited', 'archived'] as const
 type ArchiveReason = (typeof ARCHIVE_REASONS)[number]
@@ -14,6 +15,8 @@ const upsertSchema = z.object({
   phone: z.string().optional().nullable(),
   monthly_salary: z.number().nonnegative(),
   joining_date: z.string().min(8),
+  exit_date: z.string().min(8).optional().nullable(),
+  last_working_day: z.string().min(8).optional().nullable(),
   is_active: z.boolean().optional(),
   pin: z.string().optional().nullable(),
   warehouse_id: z.string().uuid().optional().nullable(),
@@ -23,7 +26,7 @@ const archiveSchema = z.object({
   reason: z.enum(ARCHIVE_REASONS).default('archived'),
 })
 
-const EMP_SELECT = 'id, emp_code, name, phone, monthly_salary, per_day_rate, joining_date, is_active, archive_reason, archived_at, login_pin, warehouse_id, warehouses(id, code, name)'
+const EMP_SELECT = 'id, emp_code, name, phone, monthly_salary, per_day_rate, joining_date, exit_date, last_working_day, is_active, archive_reason, archived_at, login_pin, warehouse_id, warehouses(id, code, name)'
 const ARCHIVE_SELECT = 'id, emp_code, name, joining_date, archive_reason, archived_at, warehouse_id, warehouses(id, code, name)'
 
 function publicEmployee(row: Record<string, unknown>) {
@@ -168,9 +171,33 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
           'id, emp_code, name, phone, monthly_salary, per_day_rate, joining_date, is_active, login_pin, warehouse_id, warehouses(id, code, name)',
         ).single()
         if (retry.error) return reply.code(400).send({ error: retry.error.message })
+        const actor = adminActor(req)
+        if (req.admin?.company_id) {
+          await writeAuditLog({
+            companyId: req.admin.company_id,
+            category: 'employee',
+            action: 'create',
+            entityType: 'employee',
+            entityId: (retry.data as { id: string }).id,
+            ...actor,
+            newValues: { emp_code: body.emp_code, name: body.name },
+          }).catch(() => undefined)
+        }
         return { employee: publicEmployee(retry.data as Record<string, unknown>) }
       }
       return reply.code(400).send({ error: msg })
+    }
+    const actor = adminActor(req)
+    if (req.admin?.company_id) {
+      await writeAuditLog({
+        companyId: req.admin.company_id,
+        category: 'employee',
+        action: 'create',
+        entityType: 'employee',
+        entityId: data.id as string,
+        ...actor,
+        newValues: { emp_code: body.emp_code, name: body.name },
+      }).catch(() => undefined)
     }
     return { employee: publicEmployee(data) }
   })
@@ -225,6 +252,13 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
     if (body.emp_code != null) patch.emp_code = body.emp_code.trim()
     if (body.phone !== undefined) patch.phone = body.phone
     if (body.joining_date != null) patch.joining_date = body.joining_date
+    if (body.exit_date !== undefined) patch.exit_date = body.exit_date
+    if (body.last_working_day !== undefined) patch.last_working_day = body.last_working_day
+    if (body.exit_date || body.last_working_day) {
+      const end = body.last_working_day ?? body.exit_date
+      const today = new Date().toISOString().slice(0, 10)
+      if (end && end < today) patch.is_active = false
+    }
     if (body.is_active != null) {
       patch.is_active = body.is_active
       if (body.is_active) {
@@ -241,6 +275,12 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
       patch.per_day_rate = Math.round((body.monthly_salary / divisor) * 100) / 100
     }
     if (body.pin) patch.login_pin = await hashPin(body.pin)
+
+    const companyId = access.company_id
+    const { data: before } = companyId
+      ? await getDb().from('employees').select('name, emp_code, monthly_salary, warehouse_id, exit_date, last_working_day, is_active, joining_date')
+        .eq('id', id).eq('company_id', companyId).maybeSingle()
+      : { data: null }
 
     const { data, error } = await getDb()
       .from('employees')
@@ -259,6 +299,19 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
       return reply.code(400).send({ error: msg })
     }
     if (!data) return reply.code(404).send({ error: 'Not found' })
+    const actor = adminActor(req)
+    const auditNew = { ...patch }
+    if (auditNew.login_pin) auditNew.login_pin = '[set]' as unknown as string
+    await writeAuditLog({
+      companyId: companyId ?? access.company_id ?? '',
+      category: 'employee',
+      action: 'update',
+      entityType: 'employee',
+      entityId: id,
+      ...actor,
+      oldValues: (before ?? {}) as Record<string, unknown>,
+      newValues: auditNew as Record<string, unknown>,
+    }).catch(() => undefined)
     return { employee: publicEmployee(data as Record<string, unknown>) }
   })
 
@@ -296,6 +349,16 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
       return reply.code(400).send({ error: error.message })
     }
     if (!data) return reply.code(404).send({ error: 'Not found' })
+    const actor = adminActor(req)
+    await writeAuditLog({
+      companyId: access.company_id ?? '',
+      category: 'employee',
+      action: 'archive',
+      entityType: 'employee',
+      entityId: id,
+      ...actor,
+      metadata: { reason: parsed.data.reason },
+    }).catch(() => undefined)
     return { employee: publicEmployee(data as Record<string, unknown>) }
   })
 
@@ -328,6 +391,15 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
       return reply.code(400).send({ error: error.message })
     }
     if (!data) return reply.code(404).send({ error: 'Not found' })
+    const actor = adminActor(req)
+    await writeAuditLog({
+      companyId: access.company_id ?? '',
+      category: 'employee',
+      action: 'restore',
+      entityType: 'employee',
+      entityId: id,
+      ...actor,
+    }).catch(() => undefined)
     return { employee: publicEmployee(data as Record<string, unknown>) }
   })
 
@@ -360,6 +432,16 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
       if (error) return reply.code(400).send({ error: error.message })
     }
     const { data } = await db.from('employee_type_overrides').select('*').eq('employee_id', id)
+    const actor = adminActor(req)
+    await writeAuditLog({
+      companyId: access.company_id ?? '',
+      category: 'payroll',
+      action: 'salary_type_overrides',
+      entityType: 'employee',
+      entityId: id,
+      ...actor,
+      newValues: { overrides: parsed.data.overrides },
+    }).catch(() => undefined)
     return { overrides: data ?? [] }
   })
 }
