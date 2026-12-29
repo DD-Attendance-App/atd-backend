@@ -34,7 +34,7 @@ export const workforceRoutes: FastifyPluginAsync = async (app) => {
     const companyId = await companyOr503(req, reply)
     if (!companyId) return
     const body = z.object({ workforce_management_enabled: z.boolean() }).strict().safeParse(req.body)
-    if (!body.success) return reply.code(400).send({ error: body.error.flatten() })
+    if (!body.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const { data, error } = await getDb().from('companies').update({
       workforce_management_enabled: body.data.workforce_management_enabled,
       updated_at: new Date().toISOString(),
@@ -89,7 +89,7 @@ export const workforceRoutes: FastifyPluginAsync = async (app) => {
     const companyId = await companyOr503(req, reply)
     if (!companyId) return
     const parsed = policySchema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const row = { company_id: companyId, ...parsed.data }
     const { data, error } = await getDb().from('workforce_policy_versions').insert(row).select('*').single()
     if (error) return reply.code(400).send({ error: error.message })
@@ -141,7 +141,7 @@ export const workforceRoutes: FastifyPluginAsync = async (app) => {
     const companyId = await companyOr503(req, reply)
     if (!companyId) return
     const parsed = shiftSchema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const { data, error } = await getDb().from('shift_templates')
       .insert({ company_id: companyId, ...parsed.data, updated_at: new Date().toISOString() })
       .select('*').single()
@@ -166,7 +166,7 @@ export const workforceRoutes: FastifyPluginAsync = async (app) => {
     if (!companyId) return
     const { id } = req.params as { id: string }
     const parsed = shiftSchema.partial().safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const { data, error } = await getDb().from('shift_templates')
       .update({ ...parsed.data, updated_at: new Date().toISOString() })
       .eq('id', id).eq('company_id', companyId).select('*').maybeSingle()
@@ -212,7 +212,7 @@ export const workforceRoutes: FastifyPluginAsync = async (app) => {
     const companyId = await companyOr503(req, reply)
     if (!companyId) return
     const parsed = assignSchema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const { data, error } = await getDb().from('shift_assignments')
       .insert({ company_id: companyId, ...parsed.data }).select('*').single()
     if (error) return reply.code(400).send({ error: error.message })
@@ -261,7 +261,7 @@ export const workforceRoutes: FastifyPluginAsync = async (app) => {
     const companyId = await companyOr503(req, reply)
     if (!companyId) return
     const parsed = leaveTypeSchema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const { data, error } = await getDb().from('leave_types')
       .insert({ company_id: companyId, ...parsed.data }).select('*').single()
     if (error) return reply.code(400).send({ error: error.message })
@@ -285,7 +285,7 @@ export const workforceRoutes: FastifyPluginAsync = async (app) => {
     if (!companyId) return
     const { id } = req.params as { id: string }
     const parsed = leaveTypeSchema.partial().safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const { data, error } = await getDb().from('leave_types')
       .update(parsed.data).eq('id', id).eq('company_id', companyId).select('*').maybeSingle()
     if (error) return reply.code(400).send({ error: error.message })
@@ -315,7 +315,7 @@ export const workforceRoutes: FastifyPluginAsync = async (app) => {
       effective_date: z.string().date().optional(),
       note: z.string().optional(),
     }).strict().safeParse(req.body)
-    if (!body.success) return reply.code(400).send({ error: body.error.flatten() })
+    if (!body.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const { data, error } = await getDb().rpc('post_leave_ledger_v1', {
       p_company: companyId,
       p_employee: body.data.employee_id,
@@ -356,7 +356,7 @@ export const workforceRoutes: FastifyPluginAsync = async (app) => {
       status: z.enum(['approved', 'rejected']),
       note: z.string().optional(),
     }).strict().safeParse(req.body)
-    if (!body.success) return reply.code(400).send({ error: body.error.flatten() })
+    if (!body.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const { data, error } = await getDb().from('overtime_entries').update({
       status: body.data.status,
       note: body.data.note ?? null,
@@ -405,7 +405,7 @@ export const workforceRoutes: FastifyPluginAsync = async (app) => {
       year: z.number().int().min(2000).max(2100),
       month: z.number().int().min(1).max(12),
     }).strict().safeParse(req.body)
-    if (!body.success) return reply.code(400).send({ error: body.error.flatten() })
+    if (!body.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const { runLeaveAccrual } = await import('../services/leave-accrual.js')
     return runLeaveAccrual(companyId, body.data.year, body.data.month)
   })
@@ -447,7 +447,7 @@ export const workforceRoutes: FastifyPluginAsync = async (app) => {
       apply_leave_types: z.boolean().optional(),
       assign_company_shift: z.boolean().optional(),
     }).strict().safeParse(req.body ?? {})
-  if (!body.success) return reply.code(400).send({ error: body.error.flatten() })
+  if (!body.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const opts = body.data
     const today = await localDateForCompanyNow(companyId)
 

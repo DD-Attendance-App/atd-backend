@@ -24,6 +24,7 @@ import { attendanceAutomationRoutes } from './routes/attendance-automation.js'
 import { schedulerRoutes } from './routes/scheduler.js'
 import { workforceRoutes } from './routes/workforce.js'
 import { payrollAdminRoutes } from './routes/payroll-admin.js'
+import { profileAvatarRoutes } from './routes/profile-avatars.js'
 
 export async function buildApp() {
   const app = Fastify({
@@ -46,6 +47,7 @@ export async function buildApp() {
 
   await app.register(healthRoutes)
   await app.register(authRoutes)
+  await app.register(profileAvatarRoutes)
   await app.register(dashboardRoutes)
   await app.register(reportRoutes)
   await app.register(warehouseRoutes)

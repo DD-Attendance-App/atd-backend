@@ -74,4 +74,16 @@ describe('P0 security source contracts', () => {
     expect(whAfter).toBeGreaterThan(companyBefore)
     expect(createSlice).toContain('cleanupCreatedUser')
   })
+
+  it('team PATCH is company-scoped and does not globally deactivate multi-company users', () => {
+    const src = read('routes/team.ts')
+    const patchIdx = src.indexOf("app.patch('/api/admin/team/users/:id'")
+    expect(patchIdx).toBeGreaterThan(-1)
+    const slice = src.slice(patchIdx, patchIdx + 7000)
+    expect(slice).toContain('Select a company first. Team updates are company-scoped.')
+    expect(slice).toContain('User is not a member of this company')
+    expect(slice).toContain("from('company_members')")
+    expect(slice).toContain('Password reset is not available here')
+    expect(slice).not.toMatch(/patch\.is_active\s*=\s*body\.is_active/)
+  })
 })

@@ -2,6 +2,7 @@ import type { FastifyPluginAsync } from 'fastify'
 import multipart from '@fastify/multipart'
 import ExcelJS from 'exceljs'
 import { z } from 'zod'
+import { env } from '../config.js'
 import { getDb } from '../db/supabase.js'
 import {
   addSheetHeader,
@@ -10,13 +11,32 @@ import {
   styleHeaderRow,
   workbookBuffer,
 } from '../lib/excel-style.js'
-import { readMultipartFile, uploadExpenseProof } from '../lib/expense-proofs.js'
+import {
+  createAuthorizedProofUrl,
+  expenseProofStorageRef,
+  extractExpenseProofPath,
+  readMultipartFile,
+  storagePathAllowedForCompany,
+  uploadExpenseProof,
+} from '../lib/expense-proofs.js'
 import {
   applyAdminCompanyEq,
   assertTripWarehouseAccess,
   assertWarehouseAccess,
   resolveWarehouseFilter,
 } from '../lib/warehouse-scope.js'
+import {
+  beginExpenseProof,
+  completeExpenseProof,
+  createExpenseFundIdempotent,
+  createExpenseTripIdempotent,
+  expenseOperationHttpError,
+  fundEntryFingerprint,
+  listRecoverableExpenseOperations,
+  proofUploadFingerprint,
+  requireOperationKey,
+  tripCreateFingerprint,
+} from '../lib/expense-operations.js'
 
 const tripSchema = z.object({
   employee_id: z.string().uuid(),
@@ -27,6 +47,8 @@ const tripSchema = z.object({
   end_date: z.string().optional().nullable(),
   notes: z.string().optional().nullable(),
   created_by_name: z.string().optional().nullable(),
+  operation_key: z.string().uuid(),
+  expects_fund: z.boolean().optional(),
 })
 
 const fundSchema = z.object({
@@ -37,6 +59,8 @@ const fundSchema = z.object({
   payment_method: z.enum(['cash', 'upi', 'online']).optional(),
   proof_url: z.string().min(1).optional().nullable(),
   proof_name: z.string().optional().nullable(),
+  operation_key: z.string().uuid(),
+  parent_key: z.string().uuid().optional().nullable(),
 })
 
 const lineSchema = z.object({
@@ -53,6 +77,35 @@ const lineSchema = z.object({
 })
 
 const LINE_CATEGORIES = new Set(['travel', 'food', 'lodging', 'material', 'labour', 'misc'])
+
+function persistProofRef(proofUrl: string | null | undefined, companyId: string | null): string | null {
+  if (!proofUrl) return null
+  const path = extractExpenseProofPath(proofUrl)
+  if (!path) {
+    if (env.TENANT_MODE) throw new Error('Proof must be an uploaded company expense file.')
+    return proofUrl
+  }
+  if (companyId && !storagePathAllowedForCompany(path, companyId)) {
+    throw new Error('Forbidden — storage object outside company scope')
+  }
+  return expenseProofStorageRef(path)
+}
+
+async function resignProofRows<T extends { proof_url?: string | null }>(
+  rows: T[],
+  companyId: string | null,
+): Promise<T[]> {
+  if (!companyId) return rows
+  return Promise.all(rows.map(async (row) => {
+    const path = extractExpenseProofPath(row.proof_url)
+    if (!path) return row
+    try {
+      return { ...row, proof_url: await createAuthorizedProofUrl({ path, companyId }) }
+    } catch {
+      return { ...row, proof_url: null }
+    }
+  }))
+}
 
 async function tripTotals(tripId: string) {
   const db = getDb()
@@ -173,6 +226,20 @@ export const expenseRoutes: FastifyPluginAsync = async (app) => {
     return { trips: withTotals(trips, totalsMap) }
   })
 
+  app.get('/api/admin/expenses/operations', {
+    preHandler: [app.authenticateAdmin, app.requirePermission('salary:view')],
+  }, async (req, reply) => {
+    const companyId = req.admin?.company_id
+    if (!companyId) return reply.code(403).send({ error: 'Company access required' })
+    const listed = await listRecoverableExpenseOperations(companyId)
+    if (listed.error) {
+      const mapped = expenseOperationHttpError(listed.error)
+      if (mapped) return reply.code(mapped.status).send(mapped.body)
+      return reply.code(500).send({ error: listed.error.message })
+    }
+    return { operations: listed.data ?? [] }
+  })
+
   app.get('/api/admin/expenses/:id', {
     preHandler: [app.authenticateAdmin, app.requirePermission('salary:view')],
   }, async (req, reply) => {
@@ -193,40 +260,74 @@ export const expenseRoutes: FastifyPluginAsync = async (app) => {
       db.from('expense_lines').select('*').eq('trip_id', id).order('spend_date', { ascending: false }),
     ])
     const totals = await tripTotals(id)
-    return { trip, funds: funds ?? [], lines: lines ?? [], totals }
+    const companyId = access.company_id ?? req.admin?.company_id ?? null
+    return {
+      trip,
+      funds: await resignProofRows(funds ?? [], companyId),
+      lines: await resignProofRows(lines ?? [], companyId),
+      totals,
+    }
   })
 
   app.post('/api/admin/expenses', {
     preHandler: [app.authenticateAdmin, app.requirePermission('salary:edit')],
   }, async (req, reply) => {
     const parsed = tripSchema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const body = parsed.data
 
     const { data: emp } = await getDb()
       .from('employees')
-      .select('warehouse_id')
+      .select('warehouse_id, company_id')
       .eq('id', body.employee_id)
       .maybeSingle()
     if (!assertWarehouseAccess(req, reply, emp?.warehouse_id ?? null)) return
 
-    const { data, error } = await getDb()
-      .from('expense_trips')
-      .insert({
-        employee_id: body.employee_id,
-        category: body.category ?? 'trip',
-        title: body.title.trim(),
-        location: body.location ?? null,
-        start_date: body.start_date,
-        end_date: body.end_date ?? null,
-        notes: body.notes ?? null,
-        created_by_name: body.created_by_name ?? null,
-        status: 'open',
-      })
-      .select('*')
-      .single()
-    if (error) return reply.code(400).send({ error: error.message })
-    return { trip: data }
+    const companyId = req.admin?.company_id ?? emp?.company_id ?? null
+    if (!companyId) return reply.code(403).send({ error: 'Company access required' })
+    if (emp?.company_id && emp.company_id !== companyId) {
+      return reply.code(403).send({ error: 'Employee is outside company scope' })
+    }
+
+    let operationKey: string
+    try {
+      operationKey = requireOperationKey(body.operation_key)
+    } catch (e) {
+      return reply.code(400).send({ error: e instanceof Error ? e.message : 'A valid operation identifier is required.' })
+    }
+
+    const fingerprint = tripCreateFingerprint({
+      employee_id: body.employee_id,
+      category: body.category ?? 'trip',
+      title: body.title,
+      location: body.location ?? null,
+      start_date: body.start_date,
+      end_date: body.end_date ?? null,
+      notes: body.notes ?? null,
+      created_by_name: body.created_by_name ?? null,
+      expects_fund: Boolean(body.expects_fund),
+    })
+    const created = await createExpenseTripIdempotent({
+      companyId,
+      operationKey,
+      fingerprint,
+      employeeId: body.employee_id,
+      category: body.category ?? 'trip',
+      title: body.title.trim(),
+      location: body.location ?? null,
+      startDate: body.start_date,
+      endDate: body.end_date ?? null,
+      notes: body.notes ?? null,
+      createdByName: body.created_by_name ?? null,
+      expectsFund: Boolean(body.expects_fund),
+    })
+    if (created.error || !created.data) {
+      const mapped = expenseOperationHttpError(created.error)
+      if (mapped) return reply.code(mapped.status).send(mapped.body)
+      return reply.code(400).send({ error: created.error?.message ?? 'Trip could not be created' })
+    }
+    const payload = created.data as { trip?: unknown }
+    return { trip: payload.trip ?? created.data }
   })
 
   app.patch('/api/admin/expenses/:id', {
@@ -240,7 +341,7 @@ export const expenseRoutes: FastifyPluginAsync = async (app) => {
       employee_id: z.string().uuid().optional(),
     }).omit({ employee_id: true })
     const parsed = schema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     const { data, error } = await getDb()
       .from('expense_trips')
@@ -262,21 +363,71 @@ export const expenseRoutes: FastifyPluginAsync = async (app) => {
     if (access.trip.status !== 'open') {
       return reply.code(400).send({ error: 'Trip is not open for edits' })
     }
-    const kindQ = (req.query as { kind?: string }).kind
-    const kind = kindQ === 'line' ? 'line' : 'fund'
+    const query = req.query as { kind?: string; operation_key?: string; parent_key?: string }
+    const kind = query.kind === 'line' ? 'line' : 'fund'
     const file = await req.file()
     if (!file) return reply.code(400).send({ error: 'File required' })
+    const companyId = access.company_id ?? req.admin?.company_id ?? null
+    if (!companyId) return reply.code(403).send({ error: 'Company access required' })
+    let operationKey: string
+    try {
+      operationKey = requireOperationKey(query.operation_key)
+    } catch (e) {
+      return reply.code(400).send({ error: e instanceof Error ? e.message : 'A valid operation identifier is required.' })
+    }
+    let parentKey: string | null = null
+    if (query.parent_key) {
+      try {
+        parentKey = requireOperationKey(query.parent_key)
+      } catch {
+        return reply.code(400).send({ error: 'A valid parent operation identifier is required.' })
+      }
+    }
     try {
       const part = await readMultipartFile(file)
+      const fingerprint = proofUploadFingerprint({
+        trip_id: id,
+        kind,
+        filename: part.filename,
+        buffer: part.buffer,
+      })
+      const begun = await beginExpenseProof({
+        companyId,
+        operationKey,
+        fingerprint,
+        tripId: id,
+        parentKey,
+      })
+      if (begun.error) {
+        const mapped = expenseOperationHttpError(begun.error)
+        if (mapped) return reply.code(mapped.status).send(mapped.body)
+        return reply.code(400).send({ error: begun.error.message })
+      }
+      const begunData = begun.data as { status?: string; result?: Record<string, unknown> } | null
+      if (begunData?.status === 'completed' && begunData.result) {
+        return begunData.result
+      }
       const uploaded = await uploadExpenseProof({
         tripId: id,
         kind,
         filename: part.filename,
         mime: part.mime,
         buffer: part.buffer,
-        companyId: access.company_id ?? req.admin?.company_id ?? null,
+        companyId,
+        operationKey,
       })
-      return uploaded
+      const completed = await completeExpenseProof({
+        companyId,
+        operationKey,
+        fingerprint,
+        result: uploaded,
+      })
+      if (completed.error || !completed.data) {
+        const mapped = expenseOperationHttpError(completed.error)
+        if (mapped) return reply.code(mapped.status).send(mapped.body)
+        return reply.code(400).send({ error: completed.error?.message ?? 'Proof upload could not be recorded' })
+      }
+      return completed.data
     } catch (e) {
       return reply.code(400).send({ error: e instanceof Error ? e.message : 'Upload failed' })
     }
@@ -292,49 +443,57 @@ export const expenseRoutes: FastifyPluginAsync = async (app) => {
       return reply.code(400).send({ error: 'Trip is not open — reopen to add given cash' })
     }
     const parsed = fundSchema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const method = parsed.data.payment_method ?? 'cash'
     if ((method === 'upi' || method === 'online') && !parsed.data.proof_url) {
       return reply.code(400).send({ error: 'Payment screenshot required for UPI / online' })
     }
-    const { data, error } = await getDb()
-      .from('expense_funds')
-      .insert({
-        trip_id: id,
-        amount: parsed.data.amount,
-        given_date: parsed.data.given_date ?? new Date().toISOString().slice(0, 10),
-        given_by: parsed.data.given_by.trim(),
-        notes: parsed.data.notes ?? null,
-        payment_method: method,
-        proof_url: parsed.data.proof_url ?? null,
-        proof_name: parsed.data.proof_name ?? null,
-      })
-      .select('*')
-      .single()
-    if (error) {
-      // Legacy DB without new columns — retry minimal insert
-      if (/column .* does not exist/i.test(error.message)) {
-        const retry = await getDb()
-          .from('expense_funds')
-          .insert({
-            trip_id: id,
-            amount: parsed.data.amount,
-            given_date: parsed.data.given_date ?? new Date().toISOString().slice(0, 10),
-            given_by: parsed.data.given_by.trim(),
-            notes: parsed.data.notes ?? null,
-          })
-          .select('*')
-          .single()
-        if (retry.error) return reply.code(400).send({ error: retry.error.message })
-        return {
-          fund: retry.data,
-          totals: await tripTotals(id),
-          warning: 'Run migrations/v5-expense-payment-proofs.sql for payment method & proofs',
-        }
-      }
-      return reply.code(400).send({ error: error.message })
+    let proofUrl: string | null
+    try {
+      proofUrl = persistProofRef(parsed.data.proof_url, access.company_id ?? req.admin?.company_id ?? null)
+    } catch (e) {
+      return reply.code(400).send({ error: e instanceof Error ? e.message : 'Invalid proof' })
     }
-    return { fund: data, totals: await tripTotals(id) }
+    const companyId = access.company_id ?? req.admin?.company_id ?? null
+    if (!companyId) return reply.code(403).send({ error: 'Company access required' })
+    let operationKey: string
+    try {
+      operationKey = requireOperationKey(parsed.data.operation_key)
+    } catch (e) {
+      return reply.code(400).send({ error: e instanceof Error ? e.message : 'A valid operation identifier is required.' })
+    }
+    const givenDate = parsed.data.given_date ?? new Date().toISOString().slice(0, 10)
+    const fingerprint = fundEntryFingerprint({
+      trip_id: id,
+      amount: parsed.data.amount,
+      given_date: givenDate,
+      given_by: parsed.data.given_by,
+      notes: parsed.data.notes ?? null,
+      payment_method: method,
+      proof_url: proofUrl,
+      proof_name: parsed.data.proof_name ?? null,
+    })
+    const created = await createExpenseFundIdempotent({
+      companyId,
+      operationKey,
+      fingerprint,
+      tripId: id,
+      amount: parsed.data.amount,
+      givenDate,
+      givenBy: parsed.data.given_by.trim(),
+      notes: parsed.data.notes ?? null,
+      paymentMethod: method,
+      proofUrl,
+      proofName: parsed.data.proof_name ?? null,
+      parentKey: parsed.data.parent_key ?? null,
+    })
+    if (created.error || !created.data) {
+      const mapped = expenseOperationHttpError(created.error)
+      if (mapped) return reply.code(mapped.status).send(mapped.body)
+      return reply.code(400).send({ error: created.error?.message ?? 'Fund entry could not be saved' })
+    }
+    const payload = created.data as { fund?: unknown }
+    return { fund: payload.fund ?? created.data, totals: await tripTotals(id) }
   })
 
   app.delete('/api/admin/expenses/:id/funds/:fundId', {
@@ -385,7 +544,13 @@ export const expenseRoutes: FastifyPluginAsync = async (app) => {
       return reply.code(400).send({ error: 'Trip is not open — reopen to add expenses' })
     }
     const parsed = lineSchema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
+    let proofUrl: string | null
+    try {
+      proofUrl = persistProofRef(parsed.data.proof_url, access.company_id ?? req.admin?.company_id ?? null)
+    } catch (e) {
+      return reply.code(400).send({ error: e instanceof Error ? e.message : 'Invalid proof' })
+    }
     const row = {
       trip_id: id,
       spend_date: parsed.data.spend_date,
@@ -394,7 +559,7 @@ export const expenseRoutes: FastifyPluginAsync = async (app) => {
       description: parsed.data.description.trim(),
       receipt_ref: parsed.data.receipt_ref ?? null,
       payment_method: parsed.data.payment_method ?? null,
-      proof_url: parsed.data.proof_url ?? null,
+      proof_url: proofUrl,
       proof_name: parsed.data.proof_name ?? null,
       spend_location: parsed.data.spend_location ?? null,
       notes: parsed.data.notes ?? null,
@@ -702,7 +867,13 @@ export const expenseRoutes: FastifyPluginAsync = async (app) => {
       db.from('expense_funds').select('*').eq('trip_id', id).order('given_date', { ascending: false }),
       db.from('expense_lines').select('*').eq('trip_id', id).order('spend_date', { ascending: false }),
     ])
-    return { trip, funds: funds ?? [], lines: lines ?? [], totals: await tripTotals(id) }
+    const companyId = (trip as { company_id?: string | null }).company_id ?? req.employee?.company_id ?? null
+    return {
+      trip,
+      funds: await resignProofRows(funds ?? [], companyId),
+      lines: await resignProofRows(lines ?? [], companyId),
+      totals: await tripTotals(id),
+    }
   })
 
   app.post('/api/employee/expenses/:id/proofs', {
@@ -741,7 +912,14 @@ export const expenseRoutes: FastifyPluginAsync = async (app) => {
     if (!owned.ok) return reply.code(owned.code).send({ error: owned.error })
 
     const parsed = lineSchema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
+
+    let proofUrl: string | null
+    try {
+      proofUrl = persistProofRef(parsed.data.proof_url, owned.company_id ?? req.employee?.company_id ?? null)
+    } catch (e) {
+      return reply.code(400).send({ error: e instanceof Error ? e.message : 'Invalid proof' })
+    }
 
     const row = {
       trip_id: id,
@@ -751,7 +929,7 @@ export const expenseRoutes: FastifyPluginAsync = async (app) => {
       description: parsed.data.description.trim(),
       receipt_ref: parsed.data.receipt_ref ?? null,
       payment_method: parsed.data.payment_method ?? null,
-      proof_url: parsed.data.proof_url ?? null,
+      proof_url: proofUrl,
       proof_name: parsed.data.proof_name ?? null,
       spend_location: parsed.data.spend_location ?? null,
       notes: parsed.data.notes ?? null,

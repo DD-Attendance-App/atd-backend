@@ -1,7 +1,7 @@
 import { getDb } from '../db/supabase.js'
 import { companyLocalClock, localDatesLookback } from '../lib/company-local-time.js'
 import { autoMarkCalendarDay } from './auto-attendance.js'
-import { loadCompanyAttendancePolicy } from './attendance-calendar.js'
+import { readAttendancePolicy } from './attendance-calendar.js'
 import { runMissingAttendanceReminders } from './missing-attendance.js'
 
 export type SchedulerTickSummary = {
@@ -29,38 +29,56 @@ async function claimJob(companyId: string, jobType: 'auto_mark' | 'reminders', r
 }
 
 async function completeJob(jobId: string, status: 'succeeded' | 'failed', result: Record<string, unknown>) {
-  await getDb().rpc('complete_automation_job', {
+  const { data, error } = await getDb().rpc('complete_automation_job', {
     p_job_id: jobId,
     p_status: status,
     p_result: result,
   })
+  if (error || data !== true) throw new Error('Job completion could not be verified')
 }
 
-async function warehousesForCompany(companyId: string): Promise<Array<{ id: string }>> {
-  const { data } = await getDb()
+async function runJob(summary: SchedulerTickSummary, companyId: string, type: 'auto_mark' | 'reminders',
+  key: string, run: () => Promise<Record<string, unknown>>) {
+  try {
+    const jobId = await claimJob(companyId, type, key)
+    if (!jobId) {
+      summary.skipped++
+      return
+    }
+    if (type === 'auto_mark') summary.claimed_auto_mark++
+    else summary.claimed_reminders++
+    try {
+      const result = await run()
+      const failedPush = Number((result.push as { failed?: number } | undefined)?.failed ?? 0)
+      if (type === 'reminders' && failedPush > 0) {
+        await completeJob(jobId, 'failed', { ...result, error: 'Push delivery failed' })
+        summary.errors.push(`${companyId} ${type} ${key} push delivery failed`)
+        return
+      }
+      await completeJob(jobId, 'succeeded', result)
+    } catch {
+      await completeJob(jobId, 'failed', { error: 'Execution or confirmation failed' })
+      summary.errors.push(`${companyId} ${type} ${key} failed`)
+    }
+  } catch {
+    summary.errors.push(`${companyId} ${type} ${key} claim or completion failed`)
+  }
+}
+
+async function warehousesForCompany(companyId: string): Promise<Array<{ id: string; timezone?: string | null }>> {
+  const { data, error } = await getDb()
     .from('warehouses')
-    .select('id')
+    .select('id, timezone')
     .eq('company_id', companyId)
     .eq('is_active', true)
-  return data ?? []
+  if (error || !data) throw new Error('Site list unavailable')
+  return data
 }
 
-async function runAutoMarkForCompany(companyId: string, localDate: string) {
-  const policy = await loadCompanyAttendancePolicy(companyId)
-  if (!policy.auto_mark_weekly_offs && !policy.auto_mark_holidays) {
-    return { skipped_policy: true, results: [] as unknown[] }
-  }
-  const warehouses = await warehousesForCompany(companyId)
-  const targets = warehouses.length ? warehouses.map(w => w.id) : [null]
-  const results = []
-  for (const warehouseId of targets) {
-    results.push(await autoMarkCalendarDay({
-      companyId,
-      warehouseId,
-      date: localDate,
-    }))
-  }
-  return { skipped_policy: false, results }
+async function runAutoMarkForSite(companyId: string, warehouseId: string | null, date: string) {
+  const result = await autoMarkCalendarDay({ companyId, warehouseId, date })
+  if (result.error) throw new Error('Automatic attendance could not be confirmed')
+  return result
 }
 
 /**
@@ -78,83 +96,42 @@ export async function runSchedulerTick(now: Date = new Date()): Promise<Schedule
     errors: [],
   }
 
-  let companies: Array<Record<string, unknown>> | null = null
-  {
-    const full = await getDb()
-      .from('companies')
-      .select('id, timezone, status, attendance_reminder_enabled, attendance_reminder_hour, auto_mark_weekly_offs, auto_mark_holidays')
-      .in('status', ['active', 'trial'])
-    if (full.error && /column .* does not exist/i.test(full.error.message)) {
-      const basic = await getDb().from('companies').select('id, timezone, status').in('status', ['active', 'trial'])
-      if (basic.error) {
-        summary.errors.push(basic.error.message)
-        return summary
-      }
-      companies = basic.data
-    } else if (full.error) {
-      summary.errors.push(full.error.message)
-      return summary
-    } else {
-      companies = full.data
-    }
+  const { data: companies, error } = await getDb().from('companies')
+    .select('id').in('status', ['active', 'trial'])
+  if (error || !companies) {
+    summary.errors.push('Could not verify eligible companies')
+    return summary
   }
 
   for (const company of companies ?? []) {
     summary.companies += 1
     const companyId = company.id as string
-    const clock = companyLocalClock((company.timezone as string) || 'Asia/Kolkata', now)
-    const policy = await loadCompanyAttendancePolicy(companyId)
-    const datesToMark = localDatesLookback(clock.date, policy.auto_mark_lookback_days)
-
-    for (const date of datesToMark) {
-      // Past dates: wait until 01:00 local to avoid racing the previous calendar day.
-      if (date !== clock.date && clock.hour < 1) continue
-      try {
-        const jobId = await claimJob(companyId, 'auto_mark', date)
-        if (!jobId) {
-          summary.skipped += 1
-          continue
-        }
-        summary.claimed_auto_mark += 1
-        try {
-          const result = await runAutoMarkForCompany(companyId, date)
-          await completeJob(jobId, 'succeeded', { date, ...result })
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : 'auto_mark failed'
-          await completeJob(jobId, 'failed', { date, error: msg })
-          summary.errors.push(`${companyId} auto_mark ${date}: ${msg}`)
-        }
-      } catch (e) {
-        summary.errors.push(`${companyId} auto_mark claim: ${e instanceof Error ? e.message : 'error'}`)
-      }
-    }
-
-    const remindersEnabled = company.attendance_reminder_enabled !== false
-    const reminderHour = Number(company.attendance_reminder_hour ?? 18)
-    if (!remindersEnabled) {
-      summary.skipped += 1
+    const policy = await readAttendancePolicy(companyId).catch(() => null)
+    if (!policy) {
+      summary.errors.push(`${companyId} policy unavailable`)
       continue
     }
-    // Run once local calendar day at/after configured hour (recovers if instance was down).
-    if (clock.hour < reminderHour) continue
-
-    try {
-      const jobId = await claimJob(companyId, 'reminders', clock.date)
-      if (!jobId) {
-        summary.skipped += 1
-        continue
+    const clock = companyLocalClock(policy.timezone, now)
+    const sites = await warehousesForCompany(companyId).catch(() => null)
+    if (!sites) {
+      summary.errors.push(`${companyId} sites unavailable`)
+      continue
+    }
+    const targets = sites.length ? sites : [{ id: null, timezone: null }]
+    if (policy.auto_mark_weekly_offs || policy.auto_mark_holidays) {
+      for (const site of targets) {
+        const local = companyLocalClock(site.timezone || policy.timezone, now)
+        for (const date of localDatesLookback(local.date, policy.auto_mark_lookback_days)) {
+          if (date !== local.date && local.hour < 1) continue
+          const runKey = `${date}:${site.id ?? 'company'}`
+          await runJob(summary, companyId, 'auto_mark', runKey, async () =>
+            ({ ...await runAutoMarkForSite(companyId, site.id, date) }))
+        }
       }
-      summary.claimed_reminders += 1
-      try {
-        const result = await runMissingAttendanceReminders(companyId)
-        await completeJob(jobId, 'succeeded', { date: clock.date, ...result })
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : 'reminders failed'
-        await completeJob(jobId, 'failed', { date: clock.date, error: msg })
-        summary.errors.push(`${companyId} reminders: ${msg}`)
-      }
-    } catch (e) {
-      summary.errors.push(`${companyId} reminders claim: ${e instanceof Error ? e.message : 'error'}`)
+    }
+    if (policy.attendance_reminder_enabled && clock.hour >= policy.attendance_reminder_hour) {
+      await runJob(summary, companyId, 'reminders', clock.date, async () =>
+        ({ date: clock.date, ...await runMissingAttendanceReminders(companyId, undefined, clock.date) }))
     }
 
     try {

@@ -7,6 +7,7 @@ export type Permission =
   | 'attendance:edit'
   | 'salary:view'
   | 'salary:edit'
+  | 'payroll:reopen'
   | 'employees:view'
   | 'employees:edit'
   | 'requests:view'
@@ -20,19 +21,19 @@ export type Permission =
 const ROLE_PERMS: Record<AppRole | WarehouseRole, Permission[]> = {
   super_admin: [
     'dashboard:view', 'attendance:view', 'attendance:edit',
-    'salary:view', 'salary:edit', 'employees:view', 'employees:edit',
+    'salary:view', 'salary:edit', 'payroll:reopen', 'employees:view', 'employees:edit',
     'requests:view', 'requests:review', 'settings:view', 'settings:edit',
     'reports:export', 'org:manage', 'users:manage',
   ],
   owner: [
     'dashboard:view', 'attendance:view', 'attendance:edit',
-    'salary:view', 'salary:edit', 'employees:view', 'employees:edit',
+    'salary:view', 'salary:edit', 'payroll:reopen', 'employees:view', 'employees:edit',
     'requests:view', 'requests:review', 'settings:view', 'settings:edit',
     'reports:export', 'org:manage', 'users:manage',
   ],
   admin: [
     'dashboard:view', 'attendance:view', 'attendance:edit',
-    'salary:view', 'salary:edit', 'employees:view', 'employees:edit',
+    'salary:view', 'salary:edit', 'payroll:reopen', 'employees:view', 'employees:edit',
     'requests:view', 'requests:review', 'settings:view', 'settings:edit',
     'reports:export', 'org:manage', 'users:manage',
   ],
@@ -49,9 +50,9 @@ const ROLE_PERMS: Record<AppRole | WarehouseRole, Permission[]> = {
 }
 
 export function permissionsFor(role: string | null | undefined): Permission[] {
-  if (!role) return ROLE_PERMS.viewer
+  if (!role) return []
   if (role === 'super_admin') return ROLE_PERMS.super_admin
-  return ROLE_PERMS[role as AppRole | WarehouseRole] ?? ROLE_PERMS.viewer
+  return ROLE_PERMS[role as AppRole | WarehouseRole] ?? []
 }
 
 export function can(role: string | null | undefined, permission: Permission): boolean {

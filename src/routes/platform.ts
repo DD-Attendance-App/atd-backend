@@ -1,5 +1,6 @@
 import type { FastifyPluginAsync } from 'fastify'
 import { z } from 'zod'
+import { env } from '../config.js'
 import { getDb } from '../db/supabase.js'
 import { PlatformAuditError, requirePlatformAudit } from '../lib/platform-audit.js'
 import { registrationAllowed } from '../lib/registration.js'
@@ -12,9 +13,19 @@ function auditFailureReply(reply: { code: (n: number) => { send: (b: unknown) =>
   return reply.code(500).send({ error: err instanceof Error ? err.message : 'Audit failed' })
 }
 
-function denyUnlessPlatform(req: { admin?: { is_super_admin?: boolean } }, reply: { code: (n: number) => { send: (b: unknown) => unknown } }) {
+function denyUnlessPlatform(
+  req: { admin?: { is_super_admin?: boolean; aal?: string | null; id?: string } },
+  reply: { code: (n: number) => { send: (b: unknown) => unknown } },
+) {
   if (!req.admin?.is_super_admin) {
     reply.code(403).send({ error: 'Platform access required' })
+    return false
+  }
+  if (env.PLATFORM_MFA_REQUIRED && req.admin.aal !== 'aal2') {
+    reply.code(403).send({
+      error: 'Platform Super Admin requires a verified authenticator challenge.',
+      code: 'MFA_REQUIRED',
+    })
     return false
   }
   return true
@@ -87,7 +98,7 @@ export const platformRoutes: FastifyPluginAsync = async (app) => {
       status: z.enum(['active', 'suspended', 'trial']).optional(),
       name: z.string().min(1).max(120).optional(),
     }).safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     const db = getDb()
     const { data: before } = await db
@@ -160,7 +171,7 @@ export const platformRoutes: FastifyPluginAsync = async (app) => {
       display_name: z.string().min(1).max(120).optional(),
       role: z.enum(['admin', 'manager', 'viewer']).default('admin'),
     }).safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     const email = parsed.data.email.trim().toLowerCase()
     const db = getDb()
@@ -220,7 +231,7 @@ export const platformRoutes: FastifyPluginAsync = async (app) => {
       is_active: z.boolean().optional(),
       role: z.enum(['admin', 'manager', 'viewer']).optional(),
     }).safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     const { data: target } = await getDb()
       .from('user_profiles')
@@ -307,7 +318,7 @@ export const platformRoutes: FastifyPluginAsync = async (app) => {
       plan_code: z.string().min(1).optional(),
       limits_enforced: z.boolean().optional(),
     }).safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     const db = getDb()
     const { data: beforeEnt } = await db
@@ -371,6 +382,34 @@ export const platformRoutes: FastifyPluginAsync = async (app) => {
       return reply.code(500).send({ error: error.message })
     }
     return { logs: data ?? [] }
+  })
+
+  app.get('/api/platform/mfa/status', async (req, reply) => {
+    if (!req.admin?.is_super_admin) return reply.code(403).send({ error: 'Platform access required' })
+    return {
+      required: env.PLATFORM_MFA_REQUIRED,
+      aal: req.admin.aal ?? 'aal1',
+      verified: req.admin.aal === 'aal2',
+    }
+  })
+
+  app.post('/api/platform/mfa/events', async (req, reply) => {
+    if (!req.admin?.is_super_admin) return reply.code(403).send({ error: 'Platform access required' })
+    const parsed = z.object({
+      action: z.enum(['enroll_started', 'enroll_verified', 'challenge_verified', 'factor_replaced']),
+      factor_id: z.string().max(80).optional(),
+    }).safeParse(req.body)
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the MFA event.' })
+    const { error } = await getDb().from('platform_mfa_events').insert({
+      user_id: req.admin.id,
+      action: parsed.data.action,
+      factor_id: parsed.data.factor_id ?? null,
+      aal: req.admin.aal ?? null,
+    })
+    if (error && !/does not exist|schema cache/i.test(error.message)) {
+      return reply.code(503).send({ error: 'Could not record the MFA event.' })
+    }
+    return { ok: true }
   })
 
   app.get('/api/platform/permissions', async (req, reply) => {

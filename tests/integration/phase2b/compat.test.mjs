@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { compatibilityInputs, fixture, checkLayout } from './lib/compatibility.mjs'
+import { compatibilityInputs, fixture, hostedAttendanceShape, checkLayout } from './lib/compatibility.mjs'
 import { readInputs } from './lib/inputs.mjs'
 import { forwardInputs } from './lib/post-v7b.mjs'
 
@@ -23,13 +23,20 @@ test('Compatibility mode keeps the forward guards, one outer commit and the exac
   assert.equal(times('FROM PUBLIC, anon, authenticated;'),2)
   assert.doesNotMatch(sql,/ALTER TABLE public\.attendance_records ALTER COLUMN ot_hours|GRANT .* ON public\.monthly_salary/i)
 })
-test('The synthetic baseline adds actual nullable columns, zero default and a populated attribution row',async()=>{
+test('The post-v7b hosted-equivalent shape is documented separately from the seed fixture',async()=>{
+  const shape=[]
+  await hostedAttendanceShape({query:async s=>shape.push(s)})
+  assert.match(shape[0],/ADD COLUMN IF NOT EXISTS marked_by uuid REFERENCES public.user_profiles\(id\)/)
+  assert.match(shape[0],/ALTER COLUMN ot_hours SET DEFAULT 0/)
   const statements=[]
-  await fixture({query:async s=>statements.push(s)})
-  assert.match(statements[0],/ADD COLUMN marked_by uuid REFERENCES public.user_profiles\(id\)/)
-  assert.match(statements[0],/ALTER COLUMN ot_hours SET DEFAULT 0/)
+  await fixture({query:async s=>{
+    statements.push(s)
+    if (/information_schema.columns/.test(s)) return { rows: [{ n: 3 }] }
+    return { rows: [] }
+  }})
   assert.match(statements[1],/NULL,NULL,DEFAULT/)
   assert.match(statements[1],/keep this note/)
+  assert.doesNotMatch(statements.join('\n'),/ALTER TABLE public\.attendance_records/)
 })
 test('Manual clear accepts zero without ignoring nonzero hours, attribution or future metadata',()=>{
   const guard=sql.split("IF change.op = 'clear' AND (")[1].split("THEN RAISE SQLSTATE 'PT409'")[0]

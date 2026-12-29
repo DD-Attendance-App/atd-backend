@@ -13,4 +13,8 @@ describe('effectiveAdminRole', () => {
   it('keeps super_admin', () => {
     expect(effectiveAdminRole({ role: 'admin', is_super_admin: true, company_role: 'viewer' })).toBe('super_admin')
   })
+
+  it('does not fall back to the global admin role in tenant mode', () => {
+    expect(effectiveAdminRole({ role: 'admin', company_role: null }, { tenantMode: true })).toBe('')
+  })
 })

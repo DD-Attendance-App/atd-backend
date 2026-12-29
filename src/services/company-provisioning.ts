@@ -43,7 +43,7 @@ export async function provisionCompanyAttendanceDefaults(
 
   const weekday = options.weeklyOffWeekday ?? DEFAULT_WEEKLY_OFF_WEEKDAY
   const divisor = options.salaryWorkingDays ?? DEFAULT_SALARY_WORKING_DAYS
-  const seedHolidays = options.seedIndiaHolidays !== false
+  const seedHolidays = options.seedIndiaHolidays === true
 
   const { data: rpcData, error: rpcError } = await db.rpc('provision_company_attendance_defaults', {
     p_company: companyId,

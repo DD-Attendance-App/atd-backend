@@ -18,9 +18,14 @@ export const warehouseRoutes: FastifyPluginAsync = async (app) => {
       .order('name')
 
     const admin = req.admin!
-    if (admin.company_id && !canAccessAllWarehouses(admin)) {
+    if (admin.company_id && (!canAccessAllWarehouses(admin) || req.headers['x-company-id'])) {
+      // A requested company must have been resolved by the authenticated membership check.
+      if (req.headers['x-company-id'] && req.headers['x-company-id'] !== admin.company_id) {
+        return reply.code(403).send({ error: 'Company access required.' })
+      }
       query = query.eq('company_id', admin.company_id)
     } else if (!admin.is_super_admin) {
+      if (req.headers['x-company-id']) return reply.code(403).send({ error: 'Company access required.' })
       if (admin.warehouse_ids.length === 0) {
         return { warehouses: [], setupRequired: false }
       }
@@ -34,6 +39,7 @@ export const warehouseRoutes: FastifyPluginAsync = async (app) => {
         return { warehouses: [], setupRequired: true, message: error.message }
       }
       if (/column .*company_id/i.test(error.message)) {
+        if (req.headers['x-company-id']) return reply.code(503).send({ error: 'Cannot verify warehouse company.' })
         let q2 = getDb().from('warehouses').select('id, code, name, address, is_active, created_at').order('name')
         if (!admin.is_super_admin) {
           if (admin.warehouse_ids.length === 0) return { warehouses: [], setupRequired: false }
@@ -111,7 +117,7 @@ export const warehouseRoutes: FastifyPluginAsync = async (app) => {
       is_active: z.boolean().optional(),
     })
     const parsed = schema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     const { data, error } = await getDb()
       .from('warehouses')

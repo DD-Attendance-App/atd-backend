@@ -29,7 +29,22 @@ export async function loadCompanySalaryWorkingDays(companyId: string): Promise<n
   return normalizeSalaryWorkingDays(data?.salary_working_days)
 }
 
-async function readSalaryInputs(opts: SalaryOptions) {
+async function readCompanyInputs(companyId: string, opts: Pick<SalaryOptions, 'month' | 'year'>) {
+  const db = getDb()
+  const monthStart = `${opts.year}-${String(opts.month).padStart(2, '0')}-01`
+  const inputs = await Promise.all([
+    db.from('attendance_settings').select('company_id, code, calc_type, fixed_amount, multiplier')
+      .eq('company_id', companyId).eq('is_active', true),
+    db.from('companies').select('salary_working_days').eq('id', companyId).maybeSingle(),
+    loadWorkforcePolicy(companyId, monthStart).catch(() => null),
+  ])
+  if (inputs[0].error || inputs[1].error) throw new Error('Unable to load salary data. Please retry.')
+  return inputs
+}
+
+type CompanyInputs = Awaited<ReturnType<typeof readCompanyInputs>>
+
+async function readSalaryInputs(opts: SalaryOptions, shared?: CompanyInputs) {
   const db = getDb()
   const { data: employee, error } = await db.from('employees')
     .select('id, emp_code, name, monthly_salary, company_id').eq('id', opts.employeeId).single()
@@ -38,14 +53,13 @@ async function readSalaryInputs(opts: SalaryOptions) {
     || (opts.companyId !== undefined && opts.companyId !== companyId)) return null
 
   const inputs = await Promise.all([
+    shared ?? readCompanyInputs(companyId, opts),
     db.from('attendance_records').select('date, status, ot_hours, revision, updated_at').eq('company_id', companyId)
       .eq('employee_id', opts.employeeId).eq('month', opts.month).eq('year', opts.year),
     // Hosted advance_payments has created_at only (no updated_at). Selecting a missing
     // column makes PostgREST fail the whole salary/dashboard load path.
     db.from('advance_payments').select('id, amount, created_at').eq('company_id', companyId)
       .eq('employee_id', opts.employeeId).eq('deduct_month', opts.month).eq('deduct_year', opts.year),
-    db.from('attendance_settings').select('company_id, code, calc_type, fixed_amount, multiplier')
-      .eq('company_id', companyId).eq('is_active', true),
     db.from('employee_type_overrides').select('type_code, override_amount, override_multiplier')
       .eq('employee_id', opts.employeeId),
     db.from('monthly_salary').select(
@@ -55,16 +69,14 @@ async function readSalaryInputs(opts: SalaryOptions) {
       payable_amount, balance_amount`,
     ).eq('company_id', companyId)
       .eq('employee_id', opts.employeeId).eq('month', opts.month).eq('year', opts.year).maybeSingle(),
-    db.from('companies').select('salary_working_days').eq('id', companyId).maybeSingle(),
   ])
-  if (inputs.some(result => result.error)) return null
+  if (inputs[1].error || inputs[2].error || inputs[3].error || inputs[4].error) return null
   const [
+    [{ data: settings }, { data: company }, wfPolicy],
     { data: attendance },
     { data: advances },
-    { data: settings },
     { data: overrides },
     { data: saved },
-    { data: company },
   ] = inputs
   if (!attendance || !advances || !settings || !overrides) return null
 
@@ -76,7 +88,6 @@ async function readSalaryInputs(opts: SalaryOptions) {
   const workingDays = normalizeSalaryWorkingDays(company?.salary_working_days)
   const monthStart = `${opts.year}-${String(opts.month).padStart(2, '0')}-01`
   const monthEnd = new Date(Date.UTC(opts.year, opts.month, 0)).toISOString().slice(0, 10)
-  const wfPolicy = await loadWorkforcePolicy(companyId, monthStart).catch(() => null)
 
   let overtimeRows: Array<{ work_date: string; hours: number; status: string; reviewed_at?: string | null }> = []
   if (wfPolicy?.workforce_management_enabled && wfPolicy.overtime_workflow_enabled) {
@@ -154,7 +165,26 @@ function applyFinalizedSnapshot(calc: SalaryCalculation, saved: Record<string, u
 }
 
 export async function computeEmployeeSalary(opts: SalaryOptions): Promise<SalaryCalculation> {
-  const inputs = await readSalaryInputs(opts).catch(() => null)
+  return calculateEmployeeSalary(opts)
+}
+
+/** One company/month per request. Never retain payroll inputs across requests. */
+export async function computeSalarySummaries(employeeIds: string[], companyId: string, month: number, year: number) {
+  if (!employeeIds.length) return []
+  const shared = await readCompanyInputs(companyId, { month, year })
+  const summaries: SalaryCalculation[] = []
+  const batchSize = 6
+  for (let start = 0; start < employeeIds.length; start += batchSize) {
+    const batch = employeeIds.slice(start, start + batchSize)
+    summaries.push(...await Promise.all(batch.map(employeeId =>
+      calculateEmployeeSalary({ employeeId, companyId, month, year }, shared),
+    )))
+  }
+  return summaries
+}
+
+async function calculateEmployeeSalary(opts: SalaryOptions, shared?: CompanyInputs): Promise<SalaryCalculation> {
+  const inputs = await readSalaryInputs(opts, shared).catch(() => null)
   if (!inputs) throw new Error('Unable to load salary data. Please retry.')
   const {
     employee, attendance, advances, settings, overrides, saved, workingDays,

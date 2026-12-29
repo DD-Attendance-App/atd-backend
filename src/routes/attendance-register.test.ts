@@ -81,6 +81,8 @@ function from(table: string) {
       const lists: Record<string, Record<string, unknown>[]> = {
         companies: [{ id: company, status: 'active' }],
         company_members: [{ user_id: 'admin', company_id: company, is_active: true, role: 'admin' }],
+        company_holidays: [],
+        warehouse_weekly_offs: [],
         attendance_settings: ['P', 'A', 'HD', 'L'].map(code => ({ code, is_active: true, company_id: company })),
         employees: staff.map(e => ({
           ...e,
@@ -89,7 +91,7 @@ function from(table: string) {
           monthly_salary: finalized.has(e.id) ? [{ is_finalized: true }] : [],
         })),
       }
-      const matches = lists[table].filter(row => filters.every(fn => fn(row)))
+      const matches = (lists[table] ?? []).filter(row => filters.every(fn => fn(row)))
       const page = table === 'employees' ? matches.slice(offset, offset + 1) : matches
       resolve({ data: single ? matches[0] : mode === 'truncated' && offset ? [] : page, count: matches.length, error: null })
     },
@@ -128,8 +130,15 @@ async function reload() {
   const res = await day()
   expect(res.statusCode).toBe(200)
   expect(res.json()).toMatchObject({ count: 2, complete: true, date })
-  return res.json().employees as { id: string; revision: string; status: string | null }[]
+  return res.json().employees as { id: string; revision: string; status: string | null; day_kind?: string }[]
 }
+
+it('labels unmarked Sunday rows as weekly off without writing a mark', async () => {
+  records.delete(one)
+  const rows = await reload()
+  expect(rows.find(row => row.id === one)).toMatchObject({ status: null, day_kind: 'weekly_off' })
+  expect(rows.find(row => row.id === two)).toMatchObject({ status: 'A', day_kind: 'weekly_off' })
+})
 
 it('preserves two admins independent changes across a capped read and reload', async () => {
   const a = await reload()

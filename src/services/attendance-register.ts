@@ -5,6 +5,7 @@ import { requireCompanyId } from '../lib/company-scope.js'
 import { isDateWithinEmployment } from '../lib/employee-eligibility.js'
 import { resolveWarehouseFilter } from '../lib/warehouse-scope.js'
 import { adminActor, writeAuditLog } from './audit-log.js'
+import { loadCalendarRange, type DayKind } from './attendance-calendar.js'
 
 const id = z.string().uuid().toLowerCase()
 const day = z.string().date().refine(value => !value.startsWith('0000'))
@@ -43,6 +44,7 @@ type Access = { companyId: string; warehouses: string[] | null }
 type RegisterRow = {
   id: string; warehouse_id: string | null; name: string; emp_code: string
   status: string | null; revision: string | null; protected: boolean
+  day_kind?: DayKind
 }
 
 // Left embeds preserve a real blank. A missing embed, duplicate mark, failed page
@@ -102,9 +104,12 @@ export async function getAttendanceDay(req: FastifyRequest, reply: FastifyReply)
     const allowed = await access(req, reply, warehouse_id)
     if (!allowed) return
     const { employees, settings } = await readDay(allowed, date)
+    const classify = await loadCalendarRange(allowed.companyId, [date])
     return {
       date, company_id: allowed.companyId, warehouse_id: warehouse_id ?? null, complete: true,
-      count: employees.size, employees: [...employees.values()], settings,
+      count: employees.size,
+      employees: [...employees.values()].map(row => ({ ...row, day_kind: classify(row.warehouse_id, date) })),
+      settings,
     }
   } catch {
     return reply.code(503).send({ error: unavailable })

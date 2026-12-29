@@ -3,7 +3,7 @@ import { resolveAutoMarkStatusCode } from '../lib/attendance-auto-codes.js'
 import { isDateWithinEmployment } from '../lib/employee-eligibility.js'
 import {
   classifyDay,
-  loadCompanyAttendancePolicy,
+  readAttendancePolicy,
 } from './attendance-calendar.js'
 
 export type AutoMarkResult = {
@@ -42,7 +42,7 @@ async function eligibleBlankEmployees(
   const month = Number(date.slice(5, 7))
   const year = Number(date.slice(0, 4))
 
-  const [{ data: marks }, { data: approved }, { data: finalized }] = await Promise.all([
+  const [marksRead, approvedRead, finalizedRead] = await Promise.all([
     db.from('attendance_records').select('employee_id').eq('company_id', companyId).eq('date', date).in('employee_id', ids),
     db.from('attendance_requests').select('employee_id, date_from, date_to')
       .eq('company_id', companyId).eq('status', 'approved').in('employee_id', ids)
@@ -52,6 +52,12 @@ async function eligibleBlankEmployees(
       .in('employee_id', ids),
   ])
 
+  if ([marksRead, approvedRead, finalizedRead].some(read => read.error || !read.data)) {
+    throw new Error('Could not verify existing attendance, approved requests and finalized payroll.')
+  }
+  const marks = marksRead.data
+  const approved = approvedRead.data
+  const finalized = finalizedRead.data
   const marked = new Set((marks ?? []).map(m => m.employee_id))
   const protectedIds = new Set((finalized ?? []).map(f => f.employee_id))
   for (const r of approved ?? []) {
@@ -85,14 +91,14 @@ export async function autoMarkCalendarDay(input: {
   forceStatus?: 'WO' | 'HD' | null
 }): Promise<AutoMarkResult> {
   const { companyId, warehouseId, date } = input
-  const policy = await loadCompanyAttendancePolicy(companyId)
-  const day = await classifyDay(companyId, warehouseId, date)
+  const policy = await readAttendancePolicy(companyId)
+  if (!policy) throw new Error('Attendance policy unavailable')
+  const day = await classifyDay(companyId, warehouseId, date, policy)
 
-  let status: 'WO' | 'HD' | null = input.forceStatus ?? null
-  if (!status) {
-    if (day.kind === 'holiday' && policy.auto_mark_holidays) status = 'HD'
-    else if (day.kind === 'weekly_off' && policy.auto_mark_weekly_offs) status = 'WO'
-  }
+  let status: 'WO' | 'HD' | null = null
+  if (day.kind === 'holiday' && policy.auto_mark_holidays) status = 'HD'
+  else if (day.kind === 'weekly_off' && policy.auto_mark_weekly_offs) status = 'WO'
+  if (input.forceStatus && input.forceStatus !== status) throw new Error('Calendar and requested attendance do not match.')
 
   if (!status) {
     return {
@@ -151,7 +157,10 @@ export async function autoMarkCalendarDay(input: {
       }
     }
 
-    const marked = Array.isArray(data) ? data.length : 0
+    const expected = new Set(blanks.map(b => b.employee_id))
+    const marked = Array.isArray(data) ? data.filter(row =>
+      row.status === status && !!row.revision && expected.delete(row.employee_id)).length : 0
+    if (marked !== blanks.length) throw new Error('Could not verify all automatic marks.')
     return {
       date, warehouse_id: warehouseId, status,
       eligible: blanks.length, marked,

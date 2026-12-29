@@ -18,7 +18,7 @@ export const onboardingRoutes: FastifyPluginAsync = async (app) => {
       self_attendance_enabled: z.boolean().optional(),
       check_in_enabled: z.boolean().optional(),
     }).safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     const admin = req.admin!
     const db = getDb()

@@ -167,7 +167,7 @@ export const employeeHistoryRoutes: FastifyPluginAsync = async (app) => {
     const access = await assertEmployeeWarehouseAccess(req, reply, id)
     if (!access.ok) return
     const parsed = bankSchema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     const { data, error } = await getDb()
       .from('employee_bank_details')
@@ -200,7 +200,7 @@ export const employeeHistoryRoutes: FastifyPluginAsync = async (app) => {
     const companyId = await bonusCompany(req, reply)
     if (!companyId) return
     const parsed = ruleSchema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const body = parsed.data
     const row = {
       ...body,
@@ -221,7 +221,7 @@ export const employeeHistoryRoutes: FastifyPluginAsync = async (app) => {
     if (!companyId) return
     const { id } = req.params as { id: string }
     const parsed = ruleSchema.partial().safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const patch = { ...parsed.data }
     if (patch.code) patch.code = patch.code.trim().toUpperCase()
     const { data, error } = await getDb().from('leave_bonus_rules').update(patch)

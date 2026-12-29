@@ -31,7 +31,7 @@ export const requestRoutes: FastifyPluginAsync = async (app) => {
     preHandler: [app.authenticateEmployee],
   }, async (req, reply) => {
     const schema = z.object({
-      request_type: z.enum(['leave', 'half_day', 'ot_claim', 'correction', 'self_mark', 'leave_cancel']),
+      request_type: z.enum(['leave', 'half_day', 'ot_claim', 'correction', 'leave_cancel']),
       date_from: calendarDay,
       date_to: calendarDay.nullish(),
       requested_status: z.string().optional().nullable(),
@@ -42,7 +42,7 @@ export const requestRoutes: FastifyPluginAsync = async (app) => {
       reason: z.string().optional().nullable(),
     })
     const parsed = schema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     const body = parsed.data
     if (body.date_to && body.date_to < body.date_from) {

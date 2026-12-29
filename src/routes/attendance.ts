@@ -7,6 +7,7 @@ import { fetchAllPaged } from '../lib/paginate-supabase.js'
 import {
   applyAdminCompanyEq,
   canAccessAllWarehouses,
+  warehouseAllowedForAdmin,
 } from '../lib/warehouse-scope.js'
 import { adminActor, writeAuditLog } from '../services/audit-log.js'
 
@@ -29,7 +30,7 @@ export const attendanceRoutes: FastifyPluginAsync = async (app) => {
     if (!canAccessAllWarehouses(admin) || q.warehouse_id || admin.company_id) {
       let empQ = applyAdminCompanyEq(db.from('employees').select('id'), admin)
       if (q.warehouse_id) {
-        if (!canAccessAllWarehouses(admin) && !admin.warehouse_ids.includes(q.warehouse_id)) {
+        if (!warehouseAllowedForAdmin(admin, q.warehouse_id)) {
           return reply.code(403).send({ error: 'Forbidden — warehouse not assigned to you' })
         }
         empQ = empQ.eq('warehouse_id', q.warehouse_id)
@@ -128,7 +129,7 @@ export const attendanceRoutes: FastifyPluginAsync = async (app) => {
       is_active: z.boolean().optional(),
     })
     const parsed = schema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     const row: Record<string, unknown> = {
       ...parsed.data,
@@ -178,7 +179,7 @@ export const attendanceRoutes: FastifyPluginAsync = async (app) => {
       is_active: z.boolean().optional(),
     })
     const parsed = schema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     let query = getDb().from('attendance_settings').update(parsed.data).eq('id', id)
     if (!scope.legacy && scope.companyId) query = query.eq('company_id', scope.companyId)

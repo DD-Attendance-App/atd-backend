@@ -31,3 +31,8 @@ export async function verifyPin(
 export function isValidPinFormat(pin: string): boolean {
   return /^\d{4,6}$/.test(pin)
 }
+
+/** Coerce WebView/JSON numeric PINs to digit strings. */
+export function normalizePinInput(pin: unknown): string {
+  return String(pin ?? '').replace(/\D/g, '').slice(0, 6)
+}

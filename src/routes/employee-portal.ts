@@ -1,4 +1,6 @@
 import type { FastifyPluginAsync } from 'fastify'
+import { companyLocalClock } from '../lib/company-local-time.js'
+import { resolveWorkTimeZone } from '../lib/workforce-local-time.js'
 import { getDb } from '../db/supabase.js'
 import { computeEmployeeSalary } from '../services/salary.js'
 
@@ -9,25 +11,28 @@ export const employeePortalRoutes: FastifyPluginAsync = async (app) => {
 
   app.get('/api/employee/dashboard', async (req, reply) => {
     const empId = req.employee!.id
-    const now = new Date()
-    const month = now.getMonth() + 1
-    const year = now.getFullYear()
-    const today = now.toISOString().slice(0, 10)
+    const company = req.employee!.company_id
+    if (!company) return reply.code(403).send({ error: 'Company missing' })
+    const timezone = await resolveWorkTimeZone(company, req.employee!.warehouse_id ?? null)
+    const today = companyLocalClock(timezone).date
+    const month = Number(today.slice(5, 7))
+    const year = Number(today.slice(0, 4))
     const db = getDb()
 
     const [
       { data: employee, error: e1 },
-      { data: todayAtt },
+      { data: todayAtt, error: todayError },
       { data: monthAtt, error: e2 },
       { data: advances, error: e3 },
     ] = await Promise.all([
-      db.from('employees').select('id, emp_code, name, monthly_salary').eq('id', empId).maybeSingle(),
-      db.from('attendance_records').select('status').eq('employee_id', empId).eq('date', today).maybeSingle(),
-      db.from('attendance_records').select('date, status').eq('employee_id', empId).eq('month', month).eq('year', year),
+      db.from('employees').select('id, emp_code, name, monthly_salary').eq('company_id', company).eq('id', empId).maybeSingle(),
+      db.from('attendance_records').select('status').eq('company_id', company).eq('employee_id', empId).eq('date', today).maybeSingle(),
+      db.from('attendance_records').select('date, status').eq('company_id', company).eq('employee_id', empId).eq('month', month).eq('year', year),
       db.from('advance_payments').select('id, amount, date, description, deduct_month, deduct_year')
-        .eq('employee_id', empId).order('date', { ascending: false }).limit(5),
+        .eq('company_id', company).eq('employee_id', empId).order('date', { ascending: false }).limit(5),
     ])
 
+    if (todayError) return reply.code(503).send({ error: 'Could not verify today’s attendance.' })
     if (e1) return reply.code(500).send({ error: e1.message })
     if (!employee) return reply.code(404).send({ error: 'Employee not found' })
     if (e2) return reply.code(500).send({ error: e2.message })

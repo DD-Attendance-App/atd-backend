@@ -21,6 +21,7 @@ vi.mock('../lib/pin.js', () => ({
   isPinHashed: () => true,
   isValidPinFormat: () => true,
   hashPin: vi.fn(),
+  normalizePinInput: (pin: unknown) => String(pin ?? '').replace(/\D/g, '').slice(0, 6),
 }))
 vi.mock('../lib/admin-jwt.js', () => ({ verifyAdminToken: vi.fn() }))
 vi.mock('../lib/bootstrap-profile.js', () => ({ ensureAdminUserProfile: vi.fn() }))
@@ -35,14 +36,12 @@ describe('POST /api/auth/employee/login', () => {
     vi.mocked(getDb).mockReturnValue({
       from: () => ({
         select: () => ({
-          eq: () => ({
-            eq: async () => ({
-              data: [
-                { id: '1', emp_code: 'E1', login_pin: 'x', is_active: true, company_id: 'a', name: 'A' },
-                { id: '2', emp_code: 'E1', login_pin: 'x', is_active: true, company_id: 'b', name: 'B' },
-              ],
-              error: null,
-            }),
+          eq: async () => ({
+            data: [
+              { id: '1', emp_code: 'E1', login_pin: 'x', is_active: true, company_id: 'a', name: 'A' },
+              { id: '2', emp_code: 'E1', login_pin: 'x', is_active: true, company_id: 'b', name: 'B' },
+            ],
+            error: null,
           }),
         }),
       }),
@@ -52,7 +51,7 @@ describe('POST /api/auth/employee/login', () => {
     const res = await app.inject({
       method: 'POST',
       url: '/api/auth/employee/login',
-      payload: { emp_code: 'E1', pin: '1234' },
+      payload: { emp_code: 'E1', pin: 1234 },
     })
     expect(res.statusCode).toBe(409)
   })
@@ -62,7 +61,8 @@ describe('POST /api/auth/employee/login', () => {
       from: () => ({
         select: () => ({
           eq: () => ({
-            eq: async () => ({
+            maybeSingle: async () => ({ data: { emp_token_version: 1 }, error: null }),
+            then: (resolve: (value: unknown) => void) => resolve({
               data: [
                 { id: '1', emp_code: 'E1', login_pin: '$2a$hash', is_active: true, company_id: 'a0000000-0000-4000-8000-000000000001', name: 'A', monthly_salary: 0, per_day_rate: 0, warehouse_id: null, warehouses: null },
                 { id: '2', emp_code: 'E1', login_pin: '$2a$hash', is_active: true, company_id: 'b0000000-0000-4000-8000-000000000002', name: 'B', monthly_salary: 0, per_day_rate: 0, warehouse_id: null, warehouses: null },

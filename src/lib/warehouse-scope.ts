@@ -2,20 +2,38 @@ import type { FastifyReply, FastifyRequest } from 'fastify'
 import { getDb } from '../db/supabase.js'
 import type { AdminUser } from '../types/auth.js'
 
-/** Only super_admin may access every warehouse. Empty memberships = no access (fail closed). */
+/**
+ * Platform admins may access every warehouse in the selected company.
+ * Company membership is still required for non-platform users.
+ */
 export function canAccessAllWarehouses(admin: AdminUser): boolean {
   return Boolean(admin.is_super_admin)
+}
+
+export function intersectWarehouseIds(memberIds: string[], companyWarehouseIds: string[]): string[] {
+  const allowed = new Set(companyWarehouseIds)
+  return memberIds.filter(id => allowed.has(id))
 }
 
 export function allowedWarehouseIds(admin: AdminUser): string[] {
   return admin.warehouse_ids
 }
 
+/** When a company is selected, warehouse IDs must belong to that company. */
+export function warehouseAllowedForAdmin(admin: AdminUser, warehouseId: string | null | undefined): boolean {
+  if (!warehouseId) return false
+  if (admin.company_id) {
+    return admin.warehouse_ids.includes(warehouseId)
+  }
+  if (canAccessAllWarehouses(admin)) return true
+  return admin.warehouse_ids.includes(warehouseId)
+}
+
 /**
  * Resolve warehouse filter for a list query.
- * - query warehouse_id: must be allowed
+ * - query warehouse_id: must be allowed in the selected company
  * - scoped admin, no query: their warehouse_ids
- * - super_admin, no query: null (no filter)
+ * - super_admin, no query: null (no warehouse filter; company_id still applied)
  */
 export function resolveWarehouseFilter(
   admin: AdminUser,
@@ -25,7 +43,7 @@ export function resolveWarehouseFilter(
   const unrestricted = canAccessAllWarehouses(admin)
 
   if (queryWarehouseId) {
-    if (!unrestricted && !admin.warehouse_ids.includes(queryWarehouseId)) {
+    if (!warehouseAllowedForAdmin(admin, queryWarehouseId)) {
       reply.code(403).send({ error: 'Forbidden — warehouse not assigned to you' })
       return { ok: false }
     }
@@ -50,18 +68,17 @@ export function assertWarehouseAccess(
     reply.code(401).send({ error: 'Unauthorized' })
     return false
   }
-  if (canAccessAllWarehouses(admin)) return true
-  if (!warehouseId || !admin.warehouse_ids.includes(warehouseId)) {
+  if (!warehouseAllowedForAdmin(admin, warehouseId)) {
     reply.code(403).send({ error: 'Forbidden — warehouse not assigned to you' })
     return false
   }
   return true
 }
 
-/** Apply company_id filter when admin has an active company (non-platform). */
+/** Apply company_id filter whenever a company is selected, including platform support. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Supabase builders blow TS recursion limits
 export function applyAdminCompanyEq(query: any, admin: AdminUser, column = 'company_id') {
-  if (admin.company_id && !canAccessAllWarehouses(admin)) {
+  if (admin.company_id) {
     return query.eq(column, admin.company_id)
   }
   return query
@@ -105,12 +122,7 @@ export async function assertEmployeeWarehouseAccess(
     return { ok: false }
   }
   const admin = req.admin!
-  if (
-    emp.company_id
-    && admin.company_id
-    && !canAccessAllWarehouses(admin)
-    && emp.company_id !== admin.company_id
-  ) {
+  if (emp.company_id && admin.company_id && emp.company_id !== admin.company_id) {
     reply.code(403).send({ error: 'Forbidden — employee belongs to another company' })
     return { ok: false }
   }
@@ -166,12 +178,7 @@ export async function assertTripWarehouseAccess(
     ?? one?.company_id
     ?? null
   const admin = req.admin!
-  if (
-    company_id
-    && admin.company_id
-    && !canAccessAllWarehouses(admin)
-    && company_id !== admin.company_id
-  ) {
+  if (company_id && admin.company_id && company_id !== admin.company_id) {
     reply.code(403).send({ error: 'Forbidden — trip belongs to another company' })
     return { ok: false }
   }

@@ -56,6 +56,14 @@ const envSchema = z.object({
   SCHEDULER_INTERVAL_MS: z.coerce.number().int().min(15_000).max(900_000).default(60_000),
   /** Shared secret for Render Cron → POST /api/internal/scheduler/tick */
   SCHEDULER_CRON_SECRET: z.string().optional(),
+  /**
+   * Require verified AAL2 on privileged platform routes.
+   * Local default on. Production deploy still needs owner approval.
+   */
+  PLATFORM_MFA_REQUIRED: z
+    .string()
+    .default('true')
+    .transform(v => /^(1|true|yes)$/i.test(v.trim())),
 })
 
 const parsed = envSchema.safeParse(process.env)

@@ -15,13 +15,26 @@ export function compatibilityInputs(root=backendRoot) {
   return {compat:true,forward,checks}
 }
 
-// This setup is executed only while building the new private database.
-// Match the three nullable columns reported by the user and preserve an
-// existing row through both a forced transaction abort and a successful run.
-export async function fixture(db) {
+// Post-v7b compatibility tests start before v8, so they cannot run v8b.
+// This hosted-equivalent shape is a documented substitute for that path only.
+export async function hostedAttendanceShape(db) {
   await db.query(`ALTER TABLE public.attendance_records
-      ADD COLUMN marked_by uuid REFERENCES public.user_profiles(id),
+      ADD COLUMN IF NOT EXISTS marked_by uuid REFERENCES public.user_profiles(id),
       ALTER COLUMN ot_hours SET DEFAULT 0`)
+}
+
+// Seed attendance rows after the documented v8b shape bridge.
+// Fresh-install verification must apply v8b; this helper does not alter schema.
+export async function fixture(db) {
+  const shape = await db.query(`
+    SELECT count(*)::int AS n
+    FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'attendance_records'
+      AND column_name IN ('ot_hours', 'notes', 'marked_by')
+  `)
+  if (shape.rows[0].n !== 3) {
+    throw new Error('attendance_records is missing the documented v8b shape; apply v8b-attendance-record-shape.sql before v9')
+  }
   await db.query(`INSERT INTO public.attendance_records
     (employee_id,date,month,year,status,marked_by,notes,ot_hours)
     VALUES ($1,'2027-01-01',1,2027,'P','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','keep this note',1.25),

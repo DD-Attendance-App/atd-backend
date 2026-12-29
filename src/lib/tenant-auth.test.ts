@@ -76,6 +76,11 @@ describe('P0 / Phase1 tenant auth helpers', () => {
       expect(r).toEqual({ ok: true, companyId: 'cA' })
     })
 
+    it('does not default a multi-company admin to the first membership', () => {
+      expect(resolveRequestedCompanyId(undefined, ['cA', 'cC'], false)).toEqual({ ok: true, companyId: null })
+      expect(resolveRequestedCompanyId(undefined, ['cA'], false)).toEqual({ ok: true, companyId: 'cA' })
+    })
+
     it('platform admin may select any company id', () => {
       const r = resolveRequestedCompanyId('cOther', [], true)
       expect(r).toEqual({ ok: true, companyId: 'cOther' })

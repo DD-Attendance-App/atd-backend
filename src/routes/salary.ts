@@ -19,10 +19,11 @@ import {
 import { patchEmployeeMonthlySalary } from '../services/employee-salary-patch.js'
 import {
   computeEmployeeSalary,
+  computeSalarySummaries,
   loadCompanySalaryWorkingDays,
   salaryToDbRow,
 } from '../services/salary.js'
-import { clearPayslipSnapshot, persistPayslipSnapshotOnFinalize } from '../services/payslip.js'
+import { persistPayslipSnapshotOnFinalize } from '../services/payslip.js'
 import { notifyEmployee } from '../services/notifications.js'
 import { adminActor, writeAuditLog } from '../services/audit-log.js'
 
@@ -37,7 +38,7 @@ const saveSchema = periodSchema.extend({
   paid_amount: z.number().min(0).default(0),
   expected_saved_at: z.string().nullish(),
   expected_attendance_fingerprint: z.string().min(1).nullish(),
-  expected_payroll_preview_fingerprint: z.string().min(1).nullish(),
+  expected_payroll_preview_fingerprint: z.string().min(1),
   expected_employee_monthly_salary: z.number().nonnegative().nullish(),
   employee_monthly_salary: z.number().nonnegative().optional(),
 })
@@ -442,7 +443,7 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
       salary_working_days: z.number().int().min(1).max(31),
     })
     const parsed = schema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const salary_working_days = normalizeSalaryWorkingDays(parsed.data.salary_working_days)
     const { data: before } = await getDb().from('companies').select('salary_working_days').eq('id', companyId).maybeSingle()
     const { error } = await getDb()
@@ -491,20 +492,21 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
     if (error) return reply.code(500).send({ error: error.message })
 
     try {
-      const summaries = []
-      for (const emp of employees ?? []) {
-        const salary = await computeEmployeeSalary({ employeeId: emp.id, companyId, month, year })
+      const rows = employees ?? []
+      const salaries = await computeSalarySummaries(rows.map(emp => emp.id), companyId, month, year)
+      const summaries = rows.map((emp, index) => {
+        const salary = salaries[index]
         const wh = emp.warehouses
         const warehouse = Array.isArray(wh) ? wh[0] : wh
-        summaries.push({
+        return {
           ...salary,
           employee: {
             ...salary.employee,
             warehouse_id: emp.warehouse_id ?? null,
             warehouse: warehouse ?? null,
           },
-        })
-      }
+        }
+      })
 
       const totals = aggregateSalaryTotals(summaries)
 
@@ -514,9 +516,10 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
         summaries,
         totals,
       }
-    } catch (e) {
-      const message = e instanceof Error ? e.message : 'Unable to load salary data. Please retry.'
-      return reply.code(500).send({ error: message })
+    } catch {
+      return reply.code(503).send({
+        error: 'Could not verify salary for every employee this month. Check attendance codes and retry.',
+      })
     }
   })
 
@@ -526,14 +529,28 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
     const { empId } = req.params as { empId: string }
     const access = await assertEmployeeWarehouseAccess(req, reply, empId)
     if (!access.ok) return
-    const q = req.query as { month?: string; year?: string }
+    const q = req.query as { month?: string; year?: string; monthly_salary?: string }
     const month = Number(q.month)
     const year = Number(q.year)
     if (!month || !year) return reply.code(400).send({ error: 'month and year required' })
+    if (q.monthly_salary != null && q.monthly_salary.trim() === '') {
+      return reply.code(400).send({ error: 'monthly_salary must be a non-negative number.' })
+    }
+    const previewSalary = q.monthly_salary == null
+      ? undefined
+      : Number(q.monthly_salary)
+    if (previewSalary != null && (!Number.isFinite(previewSalary) || previewSalary < 0)) {
+      return reply.code(400).send({ error: 'monthly_salary must be a non-negative number.' })
+    }
 
     try {
       const companyId = req.admin!.company_id
-      const salary = await computeEmployeeSalary({ employeeId: empId, companyId, month, year })
+      const current = await computeEmployeeSalary({ employeeId: empId, companyId, month, year })
+      const salary = previewSalary != null && !current.isFinalized
+        ? await computeEmployeeSalary({
+          employeeId: empId, companyId, month, year, monthlySalaryOverride: previewSalary,
+        })
+        : current
       let advQ = getDb()
         .from('advance_payments')
         .select('*')
@@ -554,7 +571,7 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
     const access = await assertEmployeeWarehouseAccess(req, reply, empId)
     if (!access.ok) return
     const parsed = saveSchema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     const companyId = req.admin!.company_id
     if (!companyId || access.company_id !== companyId) return reply.code(403).send({ error: 'Company access required' })
@@ -577,7 +594,7 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
     const access = await assertEmployeeWarehouseAccess(req, reply, empId)
     if (!access.ok) return
     const parsed = saveSchema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const companyId = req.admin!.company_id
     if (!companyId || access.company_id !== companyId) return reply.code(403).send({ error: 'Company access required' })
     try {
@@ -592,45 +609,53 @@ export const salaryRoutes: FastifyPluginAsync = async (app) => {
   })
 
   app.post('/api/admin/salary/:empId/unfinalize', {
-    preHandler: [app.requirePermission('salary:edit')],
+    preHandler: [app.requirePermission('payroll:reopen')],
   }, async (req, reply) => {
     const { empId } = req.params as { empId: string }
     const access = await assertEmployeeWarehouseAccess(req, reply, empId)
     if (!access.ok) return
-    const parsed = periodSchema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    const parsed = periodSchema.extend({
+      reason: z.string().trim().min(1).max(500),
+      expected_updated_at: z.string().min(1),
+    }).safeParse(req.body)
+    if (!parsed.success) {
+      const missingRevision = !req.body || typeof req.body !== 'object' || !('expected_updated_at' in req.body) || !(req.body as { expected_updated_at?: unknown }).expected_updated_at
+      return reply.code(400).send({
+        error: missingRevision ? 'Expected payroll revision is required.' : 'A reopening reason is required.',
+      })
+    }
     const companyId = req.admin!.company_id
     if (!companyId || access.company_id !== companyId) return reply.code(403).send({ error: 'Company access required' })
-    const { month, year } = parsed.data
+    const { month, year, reason, expected_updated_at } = parsed.data
     const existing = await loadPayrollMonthRow(companyId, empId, month, year)
     if (!existing?.is_finalized) {
       return reply.code(400).send({ error: 'Payroll is not finalized for this month.' })
     }
-    const salary = await computeEmployeeSalary({ employeeId: empId, companyId, month, year })
-    const row = {
-      ...salaryToDbRow(salary, { is_finalized: false }),
-      company_id: companyId,
-    }
-    const { error } = await getDb()
-      .from('monthly_salary')
-      .upsert(row, { onConflict: 'employee_id,month,year' })
-    if (error) {
-      const mapped = payrollWriteHttpError(error)
-      if (mapped) return reply.code(mapped.status).send(mapped.body)
-      return reply.code(500).send({ error: error.message })
-    }
-    await clearPayslipSnapshot(companyId, empId, month, year).catch(() => undefined)
     const actor = adminActor(req)
-    await writeAuditLog({
-      companyId,
-      category: 'payroll',
-      action: 'reopen',
-      entityType: 'monthly_salary',
-      entityId: empId,
-      actorUserId: actor.actorUserId,
-      actorLabel: actor.actorLabel,
-      metadata: { month, year },
-    }).catch(() => undefined)
+    const { data, error } = await getDb().rpc('reopen_payroll_month_v1', {
+      p_company_id: companyId,
+      p_employee_id: empId,
+      p_month: month,
+      p_year: year,
+      p_reason: reason,
+      p_expected_updated_at: expected_updated_at,
+      p_actor_user_id: actor.actorUserId,
+      p_actor_label: actor.actorLabel,
+    })
+    if (error || !data) {
+      const mapped = payrollWriteHttpError(error ?? { message: 'Payroll reopen failed' })
+      if (mapped) return reply.code(mapped.status).send(mapped.body)
+      if (error && /Reopening reason is required/i.test(error.message)) {
+        return reply.code(400).send({ error: 'A reopening reason is required.' })
+      }
+      if (error && /Expected payroll revision is required/i.test(error.message)) {
+        return reply.code(400).send({ error: 'Expected payroll revision is required.' })
+      }
+      if (error && /not finalized|Payroll changed/i.test(error.message)) {
+        return reply.code(409).send({ error: error.message })
+      }
+      return reply.code(503).send({ error: 'Payroll could not be reopened. Snapshot and audit were not committed separately.' })
+    }
     const refreshed = await computeEmployeeSalary({ employeeId: empId, companyId, month, year })
     return { success: true, salary: refreshed }
   })

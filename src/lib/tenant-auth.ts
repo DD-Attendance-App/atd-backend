@@ -91,7 +91,8 @@ export function resolveRequestedCompanyId(
 
   if (isPlatformAdmin) {
     if (requested) return { ok: true, companyId: requested }
-    return { ok: true, companyId: membershipCompanyIds[0] ?? null }
+    if (membershipCompanyIds.length === 1) return { ok: true, companyId: membershipCompanyIds[0] }
+    return { ok: true, companyId: null }
   }
 
   if (requested) {
@@ -101,10 +102,10 @@ export function resolveRequestedCompanyId(
     return { ok: true, companyId: requested }
   }
 
-  if (membershipCompanyIds.length === 0) {
-    return { ok: true, companyId: null }
+  if (membershipCompanyIds.length === 1) {
+    return { ok: true, companyId: membershipCompanyIds[0] }
   }
-  return { ok: true, companyId: membershipCompanyIds[0] }
+  return { ok: true, companyId: null }
 }
 
 /**

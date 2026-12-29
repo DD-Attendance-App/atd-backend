@@ -230,7 +230,13 @@ describe('company attendance rules', () => {
     const list = await app.inject('/api/admin/salary?month=4&year=2026')
     expect(list.statusCode).toBe(200)
     expect(list.json().summaries.map((s: { employee: { id: string } }) => s.employee.id)).toEqual([first, second, outside])
-    const res = await app.inject({ method: 'POST', url: '/api/admin/salary/' + first, payload: period })
+    // The dashboard and salary list each read company rates once for all three employees.
+    expect(reads.filter(q => q.table === 'attendance_settings')).toHaveLength(2)
+    const preview = await app.inject('/api/admin/salary/' + first + '?month=4&year=2026')
+    const res = await app.inject({
+      method: 'POST', url: '/api/admin/salary/' + first,
+      payload: { ...period, expected_payroll_preview_fingerprint: preview.json().salary.payrollPreviewFingerprint },
+    })
     expect(res.statusCode).toBe(200)
     expect(writes).toMatchObject([{ table: 'monthly_salary', row: { employee_id: first, company_id: 'A', payable_amount: 26100 } }])
     expect(reads.filter(q => q.table === 'attendance_settings').every(q => q.eq.company_id === 'A')).toBe(true)

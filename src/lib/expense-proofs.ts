@@ -56,14 +56,38 @@ export function buildExpenseProofPath(opts: {
   tripId: string
   kind: 'fund' | 'line'
   filename: string
+  operationKey?: string | null
 }): string {
   assertSafeStorageSegment(opts.companyId, 'companyId')
   assertSafeStorageSegment(opts.tripId, 'tripId')
   const clean = safeName(opts.filename)
+  if (opts.operationKey) {
+    assertSafeStorageSegment(opts.operationKey, 'operationKey')
+    return `c/${opts.companyId}/${opts.tripId}/${opts.kind}/${opts.operationKey}-${clean}`
+  }
   return `c/${opts.companyId}/${opts.tripId}/${opts.kind}/${Date.now()}-${clean}`
 }
 
 /** True if object path is allowed for the given company (tenant prefix or legacy+authz). */
+export function expenseProofStorageRef(path: string) {
+  return `storage://${BUCKET}/${path}`
+}
+
+export function extractExpenseProofPath(proofUrl: string | null | undefined): string | null {
+  if (!proofUrl) return null
+  const trimmed = proofUrl.trim()
+  if (!trimmed || trimmed.includes('..')) return null
+  if (trimmed.startsWith(`storage://${BUCKET}/`)) return trimmed.slice(`storage://${BUCKET}/`.length)
+  if (trimmed.startsWith('c/') || trimmed.startsWith('legacy/')) return trimmed
+  const marker = `/${BUCKET}/`
+  const idx = trimmed.indexOf(marker)
+  if (idx >= 0) {
+    const rest = trimmed.slice(idx + marker.length).split('?')[0]
+    return rest || null
+  }
+  return null
+}
+
 export function storagePathAllowedForCompany(path: string, companyId: string): boolean {
   assertSafeStorageSegment(companyId, 'companyId')
   if (path.includes('..')) return false
@@ -74,6 +98,21 @@ export function storagePathAllowedForCompany(path: string, companyId: string): b
   return false
 }
 
+async function existingProofResult(opts: {
+  path: string
+  filename: string
+}): Promise<{ url: string; path: string; name: string; storage_ref: string } | null> {
+  const db = getDb()
+  const { data, error } = await db.storage.from(BUCKET).createSignedUrl(opts.path, 60 * 60)
+  if (error || !data?.signedUrl) return null
+  return {
+    url: data.signedUrl,
+    path: opts.path,
+    name: safeName(opts.filename),
+    storage_ref: expenseProofStorageRef(opts.path),
+  }
+}
+
 export async function uploadExpenseProof(opts: {
   tripId: string
   kind: 'fund' | 'line'
@@ -81,7 +120,8 @@ export async function uploadExpenseProof(opts: {
   mime: string
   buffer: Buffer
   companyId?: string | null
-}): Promise<{ url: string; path: string; name: string }> {
+  operationKey?: string | null
+}): Promise<{ url: string; path: string; name: string; storage_ref: string }> {
   if (opts.buffer.byteLength > MAX_BYTES) {
     throw new Error('File too large (max 8 MB)')
   }
@@ -106,7 +146,12 @@ export async function uploadExpenseProof(opts: {
     })
     if (error) throw new Error(error.message)
     const { data: signed } = await db.storage.from(BUCKET).createSignedUrl(path, 3600)
-    return { url: signed?.signedUrl ?? `storage://${BUCKET}/${path}`, path, name: clean }
+    return {
+      url: signed?.signedUrl ?? expenseProofStorageRef(path),
+      path,
+      name: clean,
+      storage_ref: expenseProofStorageRef(path),
+    }
   }
 
   await ensureBucket()
@@ -117,21 +162,33 @@ export async function uploadExpenseProof(opts: {
     tripId: opts.tripId,
     kind: opts.kind,
     filename: opts.filename,
+    operationKey: opts.operationKey,
   })
+
+  if (opts.operationKey) {
+    const existing = await existingProofResult({ path, filename: opts.filename })
+    if (existing) return existing
+  }
 
   const { error } = await db.storage.from(BUCKET).upload(path, opts.buffer, {
     contentType: mime,
     upsert: false,
   })
-  if (error) throw new Error(error.message)
+  if (error) {
+    if (opts.operationKey && /already exists|duplicate|resource already/i.test(error.message)) {
+      const existing = await existingProofResult({ path, filename: opts.filename })
+      if (existing) return existing
+    }
+    throw new Error(error.message)
+  }
 
   const { data: signed, error: signErr } = await db.storage
     .from(BUCKET)
     .createSignedUrl(path, 60 * 60) // 1 hour — re-issue via authorized endpoint
   if (signErr || !signed?.signedUrl) {
-    return { url: `storage://${BUCKET}/${path}`, path, name: clean }
+    return { url: expenseProofStorageRef(path), path, name: clean, storage_ref: expenseProofStorageRef(path) }
   }
-  return { url: signed.signedUrl, path, name: clean }
+  return { url: signed.signedUrl, path, name: clean, storage_ref: expenseProofStorageRef(path) }
 }
 
 export async function createAuthorizedProofUrl(opts: {

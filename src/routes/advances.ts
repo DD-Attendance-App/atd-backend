@@ -19,6 +19,8 @@ export const advanceRoutes: FastifyPluginAsync = async (app) => {
     }
 
     let query = getDb().from('advance_payments').select('*').order('date', { ascending: false })
+    if (req.admin!.company_id) query = query.eq('company_id', req.admin!.company_id)
+    else if (!req.admin!.is_super_admin) return reply.code(403).send({ error: 'Select a company first.' })
     if (q.employee_id) query = query.eq('employee_id', q.employee_id)
     if (q.month) query = query.eq('deduct_month', Number(q.month))
     if (q.year) query = query.eq('deduct_year', Number(q.year))
@@ -56,7 +58,7 @@ export const advanceRoutes: FastifyPluginAsync = async (app) => {
       deduct_year: z.number().int().min(2000),
     })
     const parsed = schema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     const access = await assertEmployeeWarehouseAccess(req, reply, parsed.data.employee_id)
     if (!access.ok) return

@@ -1,5 +1,7 @@
 import { getDb } from '../db/supabase.js'
-import { loadCompanyAttendancePolicy } from './attendance-calendar.js'
+import { classifyDay, readAttendancePolicy } from './attendance-calendar.js'
+import { companyLocalClock } from '../lib/company-local-time.js'
+import { resolveWorkTimeZone } from '../lib/workforce-local-time.js'
 import { isDateWithinEmployment } from '../lib/employee-eligibility.js'
 import { createNotificationsForAdmins } from './notifications.js'
 
@@ -8,31 +10,63 @@ export type SelfMarkResult =
   | { ok: true; mode: 'direct'; record: unknown }
   | { ok: false; status: number; error: string }
 
-export async function employeeSelfMark(input: {
-  employeeId: string
-  companyId: string
-  warehouseId: string | null
-  date: string
-  status?: string
-  reason?: string | null
-}): Promise<SelfMarkResult> {
-  const policy = await loadCompanyAttendancePolicy(input.companyId)
-  if (!policy.self_attendance_enabled) {
-    return { ok: false, status: 403, error: 'Self-attendance is disabled for this company.' }
-  }
+type EmployeeScope = { employeeId: string; companyId: string; warehouseId: string | null }
 
-  const status = (input.status ?? 'P').trim().toUpperCase() || 'P'
+export async function employeeAttendanceState(input: EmployeeScope) {
+  const { companyId, employeeId, warehouseId } = input
   const db = getDb()
-
-  const { data: empRow } = await db.from('employees')
-    .select('joining_date, exit_date, last_working_day, is_active')
-    .eq('id', input.employeeId)
-    .eq('company_id', input.companyId)
-    .maybeSingle()
-  if (!empRow?.is_active || !isDateWithinEmployment(input.date, empRow)) {
-    return { ok: false, status: 403, error: 'Self-attendance is not available outside your employment period.' }
+  const [policy, timezone] = await Promise.all([readAttendancePolicy(companyId), resolveWorkTimeZone(companyId, warehouseId)])
+  if (!policy) throw new Error('Policy unavailable')
+  const today = companyLocalClock(timezone).date
+  const scoped = { company_id: companyId, employee_id: employeeId }
+  const [day_kind, punch, mark, requests, payroll] = await Promise.all([
+    classifyDay(companyId, warehouseId, today, policy),
+    db.from('attendance_check_ins').select('check_in_at, check_out_at').match(scoped).eq('work_date', today).maybeSingle(),
+    db.from('attendance_records').select('status').match(scoped).eq('date', today).maybeSingle(),
+    db.from('attendance_requests').select('request_type, status, date_to').match(scoped)
+      .lte('date_from', today).or(`date_to.gte.${today},and(date_to.is.null,date_from.eq.${today})`)
+      .in('status', ['approved', 'pending', 'rejected']).order('created_at', { ascending: false }),
+    db.from('monthly_salary').select('id').match(scoped).eq('month', Number(today.slice(5, 7)))
+      .eq('year', Number(today.slice(0, 4))).eq('is_finalized', true).maybeSingle(),
+  ])
+  if (punch.error || mark.error || requests.error || !requests.data || payroll.error) throw new Error('Attendance unavailable')
+  const review = requests.data.find(row => row.request_type === 'self_mark')
+  return {
+    policy, today, day_kind, punch: punch.data, today_status: mark.data?.status ?? null,
+    review_status: review?.status ?? null,
+    protected: !!payroll.data || requests.data.some(row => row.status === 'approved'),
+    pending: requests.data.some(row => row.status === 'pending' && row.request_type === 'self_mark'),
   }
+}
 
+type State = Awaited<ReturnType<typeof employeeAttendanceState>>
+
+async function validateEntry(input: EmployeeScope, state: State) {
+  if (!state.policy.self_attendance_enabled) return 'Self-attendance is disabled for this company.'
+  if (state.day_kind.kind !== 'working') return 'Attendance is not required on this day.'
+  if (state.protected || state.today_status || state.pending) return 'Attendance is already recorded, pending or protected.'
+  const { data, error } = await getDb().from('employees')
+    .select('joining_date, exit_date, last_working_day, is_active, warehouse_id')
+    .eq('id', input.employeeId).eq('company_id', input.companyId).maybeSingle()
+  if (error || !data?.is_active || data.warehouse_id !== input.warehouseId || !isDateWithinEmployment(state.today, data)) {
+    return 'Attendance is unavailable for this employment period or site.'
+  }
+  return null
+}
+
+export async function employeeSelfMark(input: EmployeeScope & { date?: string; reason?: string | null },
+  checkedIn?: State): Promise<SelfMarkResult> {
+  const state = checkedIn ?? await employeeAttendanceState(input)
+  const { policy, today: date } = state
+  if (!checkedIn) {
+    if (!policy.self_attendance_enabled) return { ok: false, status: 403, error: 'Self-attendance is disabled.' }
+    if (input.date && input.date !== date) return { ok: false, status: 400, error: 'Use today’s date.' }
+    if (policy.check_in_enabled) return { ok: false, status: 403, error: 'Use Check in to record attendance.' }
+    const blocked = await validateEntry(input, state)
+    if (blocked) return { ok: false, status: 409, error: blocked }
+  }
+  const status = 'P'
+  const db = getDb()
   const { data: setting } = await db
     .from('attendance_settings')
     .select('code')
@@ -44,30 +78,6 @@ export async function employeeSelfMark(input: {
     return { ok: false, status: 400, error: 'Attendance code is not available.' }
   }
 
-  const { data: existing } = await db
-    .from('attendance_records')
-    .select('id, status')
-    .eq('employee_id', input.employeeId)
-    .eq('date', input.date)
-    .maybeSingle()
-  if (existing) {
-    return { ok: false, status: 409, error: 'Attendance already marked for this date. Use a correction request.' }
-  }
-
-  const month = Number(input.date.slice(5, 7))
-  const year = Number(input.date.slice(0, 4))
-  const { data: finalized } = await db
-    .from('monthly_salary')
-    .select('id')
-    .eq('employee_id', input.employeeId)
-    .eq('month', month)
-    .eq('year', year)
-    .eq('is_finalized', true)
-    .maybeSingle()
-  if (finalized) {
-    return { ok: false, status: 409, error: 'This month is finalized. Contact your administrator.' }
-  }
-
   if (policy.self_attendance_require_approval) {
     const { data: request, error } = await db
       .from('attendance_requests')
@@ -75,7 +85,7 @@ export async function employeeSelfMark(input: {
         company_id: input.companyId,
         employee_id: input.employeeId,
         request_type: 'self_mark',
-        date_from: input.date,
+        date_from: date,
         date_to: null,
         requested_status: status,
         reason: input.reason ?? 'Self attendance',
@@ -84,18 +94,21 @@ export async function employeeSelfMark(input: {
       .select('*')
       .single()
     if (error) {
+      if (error.code === '23505') return { ok: false, status: 409, error: 'Attendance is already pending.' }
       if (/self_mark|request_type|check/i.test(error.message)) {
         return { ok: false, status: 503, error: 'Self-mark requests require the v10 migration.' }
       }
-      return { ok: false, status: 400, error: error.message }
+      return { ok: false, status: 503, error: 'Could not submit attendance. Check your requests.' }
     }
+    if (!request?.id) return { ok: false, status: 503, error: 'Check your requests before retrying.' }
     await createNotificationsForAdmins({
       companyId: input.companyId,
+      warehouseId: input.warehouseId,
       type: 'self_mark_pending',
       title: 'Self-attendance pending',
-      body: `An employee requested ${status} for ${input.date}.`,
-      payload: { request_id: request.id, date: input.date, status },
-    })
+      body: `An employee requested ${status} for ${date}.`,
+      payload: { request_id: request.id, date, status },
+    }).catch(() => 0)
     return { ok: true, mode: 'request', request }
   }
 
@@ -110,33 +123,29 @@ export async function employeeSelfMark(input: {
   const { data, error } = await db.rpc('save_attendance_day_v1', {
     p_company: input.companyId,
     p_warehouses: warehouses,
-    p_date: input.date,
+    p_date: date,
     p_changes: changes,
   })
-  if (error) {
-    return { ok: false, status: 409, error: error.message || 'Could not save attendance.' }
+  const record = Array.isArray(data) && data.length === 1 ? data[0] : null
+  if (error || record?.employee_id !== input.employeeId || record.status !== status || !record.revision) {
+    return { ok: false, status: 409, error: 'Check your attendance before retrying.' }
   }
-  return { ok: true, mode: 'direct', record: Array.isArray(data) ? data[0] : data }
+  return { ok: true, mode: 'direct', record }
 }
 
-export async function employeeCheckIn(input: {
-  employeeId: string
-  companyId: string
-  warehouseId: string | null
-  date: string
-  alsoSelfMark?: boolean
-}): Promise<{ ok: true; punch: unknown; self_mark?: SelfMarkResult } | { ok: false; status: number; error: string }> {
-  const policy = await loadCompanyAttendancePolicy(input.companyId)
-  if (!policy.check_in_enabled) {
-    return { ok: false, status: 403, error: 'Check-in is disabled for this company.' }
-  }
-
+export async function employeeCheckIn(input: EmployeeScope & { date?: string }): Promise<
+  { ok: true; punch: unknown; self_mark: SelfMarkResult } | { ok: false; status: number; error: string }
+> {
+  const state = await employeeAttendanceState(input)
+  if (!state.policy.check_in_enabled) return { ok: false, status: 403, error: 'Check-in is disabled.' }
+  if (state.punch || (input.date && input.date !== state.today)) return { ok: false, status: 409, error: 'Check your current attendance.' }
+  const blocked = await validateEntry(input, state)
+  if (blocked) return { ok: false, status: 409, error: blocked }
   const db = getDb()
   const now = new Date().toISOString()
-  const { workDateForPunch, resolveEmployeeShift } = await import('./work-hours.js')
+  const workDate = state.today
+  const { resolveEmployeeShift } = await import('./work-hours.js')
   const { loadWorkforcePolicy } = await import('./workforce-policy.js')
-  const punched = await workDateForPunch(input.companyId, input.warehouseId, now)
-  const workDate = punched.workDate
   const wf = await loadWorkforcePolicy(input.companyId, workDate)
   let shift_template_id: string | null = null
   if (wf.workforce_management_enabled && wf.shift_scheduling_enabled) {
@@ -146,7 +155,7 @@ export async function employeeCheckIn(input: {
 
   const { data: punch, error } = await db
     .from('attendance_check_ins')
-    .upsert({
+    .insert({
       company_id: input.companyId,
       employee_id: input.employeeId,
       work_date: workDate,
@@ -155,7 +164,7 @@ export async function employeeCheckIn(input: {
       status: 'open',
       shift_template_id,
       updated_at: now,
-    }, { onConflict: 'employee_id,work_date' })
+    })
     .select('*')
     .single()
 
@@ -163,42 +172,30 @@ export async function employeeCheckIn(input: {
     if (/does not exist|schema cache/i.test(error.message)) {
       return { ok: false, status: 503, error: 'Check-in requires the v10 migration.' }
     }
-    return { ok: false, status: 400, error: error.message }
+    return { ok: false, status: error.code === '23505' ? 409 : 503, error: 'Check your current punch before retrying.' }
   }
 
-  let self_mark: SelfMarkResult | undefined
-  if (input.alsoSelfMark !== false && policy.self_attendance_enabled) {
-    self_mark = await employeeSelfMark({
-      employeeId: input.employeeId,
-      companyId: input.companyId,
-      warehouseId: input.warehouseId,
-      date: workDate,
-      status: 'P',
-      reason: 'Check-in',
-    })
-  }
-
+  if (!punch?.id) return { ok: false, status: 503, error: 'Check your current punch before retrying.' }
+  const self_mark = await employeeSelfMark({ ...input, reason: 'Check-in' }, state)
+    .catch((): SelfMarkResult => ({ ok: false, status: 503, error: 'Check-in recorded. Attendance needs review.' }))
   return { ok: true, punch, self_mark }
 }
 
-export async function employeeCheckOut(input: {
-  employeeId: string
-  companyId: string
-  warehouseId?: string | null
-  date: string
-}): Promise<{ ok: true; punch: unknown } | { ok: false; status: number; error: string }> {
-  const policy = await loadCompanyAttendancePolicy(input.companyId)
-  if (!policy.check_in_enabled) {
-    return { ok: false, status: 403, error: 'Check-out is disabled for this company.' }
+export async function employeeCheckOut(input: EmployeeScope & { date?: string }): Promise<
+  { ok: true; punch: unknown } | { ok: false; status: number; error: string }
+> {
+  const state = await employeeAttendanceState(input)
+  if (!state.policy.check_in_enabled || !state.policy.self_attendance_enabled || (input.date && input.date !== state.today)) {
+    return { ok: false, status: 403, error: 'Check-out is unavailable.' }
   }
-
   const db = getDb()
   const now = new Date().toISOString()
   const { data: existing } = await db
     .from('attendance_check_ins')
     .select('*')
     .eq('employee_id', input.employeeId)
-    .eq('work_date', input.date)
+    .eq('company_id', input.companyId)
+    .eq('work_date', state.today)
     .maybeSingle()
 
   if (!existing?.check_in_at) {
@@ -213,10 +210,13 @@ export async function employeeCheckOut(input: {
     .update({ check_out_at: now, status: 'complete', updated_at: now })
     .eq('id', existing.id)
     .eq('company_id', input.companyId)
+    .eq('employee_id', input.employeeId)
+    .is('check_out_at', null)
+    .eq('status', 'open')
     .select('*')
     .single()
 
-  if (error) return { ok: false, status: 400, error: error.message }
+  if (error || !punch?.check_out_at) return { ok: false, status: 409, error: 'Check your current punch before retrying.' }
 
   const { finalizeCheckOutMetrics } = await import('./work-hours.js')
   if (punch?.id && punch.check_in_at && punch.check_out_at) {
@@ -224,7 +224,7 @@ export async function employeeCheckOut(input: {
       companyId: input.companyId,
       employeeId: input.employeeId,
       warehouseId: input.warehouseId ?? null,
-      workDate: (punch.work_date as string) ?? input.date,
+      workDate: (punch.work_date as string) ?? state.today,
       punchId: punch.id as string,
       checkInAt: punch.check_in_at as string,
       checkOutAt: punch.check_out_at as string,
@@ -233,6 +233,8 @@ export async function employeeCheckOut(input: {
       .from('attendance_check_ins')
       .select('*')
       .eq('id', punch.id)
+      .eq('company_id', input.companyId)
+      .eq('employee_id', input.employeeId)
       .maybeSingle()
     if (refreshed) return { ok: true, punch: refreshed }
   }

@@ -1,7 +1,6 @@
 import type { FastifyReply, FastifyRequest } from 'fastify'
 import { env } from '../config.js'
 import { getDb } from '../db/supabase.js'
-import { canAccessAllWarehouses } from './warehouse-scope.js'
 import { interpretCompanyTableError, resolveRequestedCompanyId } from './tenant-auth.js'
 
 export type CompanyResolveOk = {
@@ -30,7 +29,7 @@ export async function resolveCompanyId(
 
   const headerRaw = req.headers['x-company-id']
   const requested = typeof headerRaw === 'string' ? headerRaw.trim() : ''
-  const isPlatform = canAccessAllWarehouses(admin)
+  const isPlatform = Boolean(admin.is_super_admin)
 
   const db = getDb()
   const { data: memberships, error } = await db
@@ -83,14 +82,22 @@ export async function resolveCompanyId(
     return { ok: false }
   }
 
-  if (resolved.companyId && !isPlatform) {
+  if (resolved.companyId) {
     const { data: co } = await db
       .from('companies')
       .select('id, status')
       .eq('id', resolved.companyId)
       .maybeSingle()
-    if (co && co.status === 'suspended') {
+    if (!co) {
+      reply.code(403).send({ error: 'Forbidden — company selection is invalid or stale' })
+      return { ok: false }
+    }
+    if (co.status === 'suspended') {
       reply.code(403).send({ error: 'Company suspended', code: 'COMPANY_SUSPENDED' })
+      return { ok: false }
+    }
+    if (co.status !== 'active' && co.status !== 'trial') {
+      reply.code(403).send({ error: 'Company is not active' })
       return { ok: false }
     }
   }
@@ -154,7 +161,7 @@ export async function assertCompanyAccess(
     return false
   }
 
-  if (canAccessAllWarehouses(req.admin!)) {
+  if (req.admin!.is_super_admin) {
     const db = getDb()
     const { data: co } = await db.from('companies').select('status').eq('id', companyId).maybeSingle()
     if (co?.status === 'suspended') {

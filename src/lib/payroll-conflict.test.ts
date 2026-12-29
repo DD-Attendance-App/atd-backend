@@ -15,4 +15,9 @@ describe('payrollWriteHttpError', () => {
   it('ignores non-PT409 errors', () => {
     expect(payrollWriteHttpError({ code: '23505', message: 'duplicate' })).toBeNull()
   })
+
+  it('maps finalized payroll even when the driver omits PT409', () => {
+    const r = payrollWriteHttpError({ code: 'P0001', message: 'Finalized payroll' })
+    expect(r).toMatchObject({ status: 409, body: { reason: 'finalized' } })
+  })
 })

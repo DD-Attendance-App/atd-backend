@@ -31,6 +31,11 @@ const POLICY_DEFAULTS: CompanyAttendancePolicy = {
 }
 
 export async function loadCompanyAttendancePolicy(companyId: string): Promise<CompanyAttendancePolicy> {
+  return await readAttendancePolicy(companyId, true) ?? { ...POLICY_DEFAULTS }
+}
+
+/** Settings reads must distinguish a failed read from a real default policy. */
+export async function readAttendancePolicy(companyId: string, allowLegacy = false): Promise<CompanyAttendancePolicy | null> {
   const { data, error } = await getDb()
     .from('companies')
     .select(`
@@ -45,6 +50,7 @@ export async function loadCompanyAttendancePolicy(companyId: string): Promise<Co
 
   if (error || !data) {
     // Pre-migration columns missing → safe defaults
+    if (!allowLegacy) return null
     if (error && /column .* does not exist/i.test(error.message)) {
       const { data: basic } = await getDb()
         .from('companies')
@@ -89,43 +95,56 @@ export async function resolveWeeklyOffWeekdays(
   const db = getDb()
   let q = db
     .from('warehouse_weekly_offs')
-    .select('weekday, warehouse_id')
+    .select('weekday, warehouse_id, is_active')
     .eq('company_id', companyId)
-    .eq('is_active', true)
   const { data, error } = await q
-  if (error || !data) return [0]
+  if (error || !data) throw new Error('Could not verify weekly offs.')
 
+  return weeklyOffDays(data, warehouseId)
+}
+
+function weeklyOffDays(data: { weekday: number; warehouse_id: string | null; is_active: boolean | null }[], warehouseId: string | null) {
   const wh = warehouseId
     ? data.filter(r => r.warehouse_id === warehouseId)
     : []
   const companyLevel = data.filter(r => r.warehouse_id == null)
   const source = wh.length > 0 ? wh : companyLevel
-  const days = [...new Set(source.map(r => Number(r.weekday)).filter(n => n >= 0 && n <= 6))]
-  return days.length ? days : [0]
+  if (!source.length) return [0]
+  return [...new Set(source.filter(r => r.is_active !== false).map(r => Number(r.weekday)).filter(n => n >= 0 && n <= 6))]
 }
 
 export async function resolveHolidayForDate(
   companyId: string,
   warehouseId: string | null,
   isoDate: string,
+  verifiedPolicy?: CompanyAttendancePolicy,
 ): Promise<{ name: string; kind: string; region_code?: string | null } | null> {
   const db = getDb()
-  const policy = await loadCompanyAttendancePolicy(companyId)
+  const policy = verifiedPolicy ?? await readAttendancePolicy(companyId)
+  if (!policy) throw new Error('Could not verify the attendance policy.')
   const { data, error } = await db
     .from('company_holidays')
     .select('name, kind, warehouse_id, region_code')
     .eq('company_id', companyId)
     .eq('holiday_date', isoDate)
     .eq('is_active', true)
-  if (error || !data?.length) return null
+  if (error || !data) throw new Error('Could not verify holidays.')
+  if (!data.length) return null
 
+  return holidayForSite(data, policy, warehouseId)
+}
+
+type CalendarHoliday = { name: string; kind: string; warehouse_id: string | null; region_code: string | null }
+
+function holidayForSite(data: CalendarHoliday[], policy: CompanyAttendancePolicy, warehouseId: string | null) {
   const regionOk = (h: { region_code?: string | null; kind?: string }) => {
     if (!h.region_code) return true
     if (!policy.holiday_region_code) return h.kind !== 'state'
     return h.region_code === policy.holiday_region_code
   }
 
-  const eligible = data.filter(regionOk)
+  const eligible = data.filter(regionOk).sort((a, b) =>
+    Number(b.region_code === policy.holiday_region_code) - Number(a.region_code === policy.holiday_region_code))
   const whMatch = warehouseId
     ? eligible.find(h => h.warehouse_id === warehouseId)
     : null
@@ -137,12 +156,44 @@ export async function resolveHolidayForDate(
 
 export type DayKind = 'working' | 'weekly_off' | 'holiday'
 
+/** Load one calendar for this scan, retaining the single-day site and region rules. */
+export async function loadCalendarRange(companyId: string, dates: string[]) {
+  const db = getDb()
+  const [policy, holidays, weekly] = await Promise.all([
+    readAttendancePolicy(companyId),
+    db.from('company_holidays').select('holiday_date, name, kind, warehouse_id, region_code')
+      .eq('company_id', companyId).eq('is_active', true).in('holiday_date', dates),
+    db.from('warehouse_weekly_offs').select('weekday, warehouse_id, is_active').eq('company_id', companyId),
+  ])
+  if (!policy || holidays.error || weekly.error || !holidays.data || !weekly.data) {
+    throw new Error('Unable to verify the attendance calendar.')
+  }
+  const weeklyRows = weekly.data
+  const offs = new Map<string | null, number[]>()
+  const byDate = new Map<string, CalendarHoliday[]>()
+  for (const holiday of holidays.data) {
+    const rows = byDate.get(holiday.holiday_date) ?? []
+    rows.push(holiday)
+    byDate.set(holiday.holiday_date, rows)
+  }
+  return (warehouseId: string | null, date: string): DayKind => {
+    if (holidayForSite(byDate.get(date) ?? [], policy, warehouseId)) return 'holiday'
+    let days = offs.get(warehouseId)
+    if (!days) {
+      days = weeklyOffDays(weeklyRows, warehouseId)
+      offs.set(warehouseId, days)
+    }
+    return days.includes(weekdayOfIsoDate(date)) ? 'weekly_off' : 'working'
+  }
+}
+
 export async function classifyDay(
   companyId: string,
   warehouseId: string | null,
   isoDate: string,
+  verifiedPolicy?: CompanyAttendancePolicy,
 ): Promise<{ kind: DayKind; holiday?: { name: string; kind: string } }> {
-  const holiday = await resolveHolidayForDate(companyId, warehouseId, isoDate)
+  const holiday = await resolveHolidayForDate(companyId, warehouseId, isoDate, verifiedPolicy)
   if (holiday) return { kind: 'holiday', holiday }
   const offs = await resolveWeeklyOffWeekdays(companyId, warehouseId)
   if (offs.includes(weekdayOfIsoDate(isoDate))) return { kind: 'weekly_off' }

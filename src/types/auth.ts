@@ -14,6 +14,8 @@ export type AdminUser = {
   /** Active company for this request (from X-Company-Id or sole membership). */
   company_id: string | null
   company_role: string | null
+  /** Supabase Auth assurance level from the access token (`aal1` / `aal2`). */
+  aal?: string | null
 }
 
 export type EmployeeUser = {

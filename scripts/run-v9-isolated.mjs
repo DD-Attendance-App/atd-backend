@@ -19,7 +19,7 @@ async function productionBaseline(db, files, pass) {
   await apply('control')
   await apply('v7')
   await db.query(
-    `ALTER TABLE public.employee_type_overrides DROP CONSTRAINT IF EXISTS employee_type_overrides_type_code_fkey`,
+    fs.readFileSync(join(backendRoot, 'migrations/v7b-pre-override-fk-bridge.sql'), 'utf8'),
   )
   await apply('v7b')
   await apply('tenants')
@@ -69,8 +69,10 @@ async function main() {
     pass('v7c-payroll-divisor.sql')
     await c.query(read('migrations/v8-payroll-atomic-upsert.sql'))
     pass('v8-payroll-atomic-upsert.sql')
+    await c.query(read('migrations/v8b-attendance-record-shape.sql'))
+    pass('v8b-attendance-record-shape.sql')
     await fixture(c)
-    pass('attendance_records nullable ot_hours/notes/marked_by (hosted-equivalent layout)')
+    pass('seeded attendance rows after the documented v8b shape')
     await c.query(read('migrations/v9-phase2b-attendance-payroll-safety.sql'))
     pass('v9-phase2b-attendance-payroll-safety.sql')
     const row = await c.query(

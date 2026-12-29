@@ -1,7 +1,8 @@
 import { getDb } from '../db/supabase.js'
+import { companyLocalClock } from '../lib/company-local-time.js'
 import {
-  classifyDay,
-  loadCompanyAttendancePolicy,
+  loadCalendarRange,
+  readAttendancePolicy,
   type DayKind,
 } from './attendance-calendar.js'
 import { isDateWithinEmployment } from '../lib/employee-eligibility.js'
@@ -31,6 +32,7 @@ function eachDate(from: string, to: string, max = 62): string[] {
 export async function findMissingAttendance(input: {
   companyId: string
   warehouseId?: string | null
+  warehouseIds?: string[]
   from: string
   to: string
   includeOffDays?: boolean
@@ -41,6 +43,8 @@ export async function findMissingAttendance(input: {
     .select('id, emp_code, name, warehouse_id, joining_date, exit_date, last_working_day')
     .eq('company_id', input.companyId)
     .eq('is_active', true)
+  if (input.warehouseIds && !input.warehouseIds.length) return { missing: [], from: input.from, to: input.to }
+  if (input.warehouseIds) empQ = empQ.in('warehouse_id', input.warehouseIds)
   if (input.warehouseId) empQ = empQ.eq('warehouse_id', input.warehouseId)
 
   const { data: employees, error } = await empQ
@@ -52,15 +56,34 @@ export async function findMissingAttendance(input: {
   }
 
   const ids = employees.map(e => e.id)
-  const { data: records } = await db
-    .from('attendance_records')
-    .select('employee_id, date')
-    .eq('company_id', input.companyId)
-    .in('employee_id', ids)
-    .gte('date', input.from)
-    .lte('date', input.to)
+  const [{ data: records, error: recordsError }, classify, requests, payroll] = await Promise.all([
+    db
+      .from('attendance_records')
+      .select('employee_id, date')
+      .eq('company_id', input.companyId)
+      .in('employee_id', ids)
+      .gte('date', input.from)
+      .lte('date', input.to),
+    loadCalendarRange(input.companyId, dates),
+    db.from('attendance_requests').select('employee_id, date_from, date_to, status, request_type')
+      .eq('company_id', input.companyId).in('employee_id', ids).lte('date_from', input.to)
+      .or(`date_to.gte.${input.from},and(date_to.is.null,date_from.gte.${input.from})`)
+      .in('status', ['approved', 'pending']),
+    db.from('monthly_salary').select('employee_id, month, year')
+      .eq('company_id', input.companyId).in('employee_id', ids).eq('is_finalized', true)
+      .gte('year', Number(input.from.slice(0, 4))).lte('year', Number(input.to.slice(0, 4))),
+  ])
 
+  if (recordsError || !records || requests.error || !requests.data || payroll.error || !payroll.data) throw new Error('Could not verify attendance records.')
   const marked = new Set((records ?? []).map(r => `${r.employee_id}:${r.date}`))
+  const protectedMonths = new Set(payroll.data.map(row =>
+    `${row.employee_id}:${row.year}-${String(row.month).padStart(2, '0')}`))
+  for (const row of requests.data) {
+    if (row.status !== 'approved' && row.request_type !== 'self_mark') continue
+    for (const date of dates) {
+      if (row.date_from <= date && date <= (row.date_to ?? row.date_from)) marked.add(`${row.employee_id}:${date}`)
+    }
+  }
   const dayCache = new Map<string, DayKind>()
   const missing: MissingRow[] = []
 
@@ -70,12 +93,11 @@ export async function findMissingAttendance(input: {
       const cacheKey = `${emp.warehouse_id ?? 'co'}:${date}`
       let kind = dayCache.get(cacheKey)
       if (!kind) {
-        const classified = await classifyDay(input.companyId, emp.warehouse_id, date)
-        kind = classified.kind
+        kind = classify(emp.warehouse_id, date)
         dayCache.set(cacheKey, kind)
       }
       if (!input.includeOffDays && kind !== 'working') continue
-      if (marked.has(`${emp.id}:${date}`)) continue
+      if (marked.has(`${emp.id}:${date}`) || protectedMonths.has(`${emp.id}:${date.slice(0, 7)}`)) continue
       missing.push({
         employee_id: emp.id,
         emp_code: emp.emp_code,
@@ -90,68 +112,48 @@ export async function findMissingAttendance(input: {
   return { missing, from: input.from, to: input.to }
 }
 
-export async function runMissingAttendanceReminders(companyId: string): Promise<{
-  missing_count: number
-  notifications: number
-}> {
-  const policy = await loadCompanyAttendancePolicy(companyId)
-  if (!policy.attendance_reminder_enabled) {
-    return { missing_count: 0, notifications: 0 }
-  }
-
-  const today = new Date().toISOString().slice(0, 10)
+export async function runMissingAttendanceReminders(companyId: string, warehouseIds?: string[], runDate?: string) {
+  const policy = await readAttendancePolicy(companyId)
+  if (!policy) throw new Error('Reminder policy unavailable')
+  const push = { sent: 0, failed: 0, skipped: 0 }
+  if (!policy.attendance_reminder_enabled) return { missing_count: 0, notifications: 0, push }
+  const today = runDate ?? companyLocalClock(policy.timezone).date
   const lookback = Math.max(1, Math.min(62, policy.missing_lookback_days))
   const fromDate = new Date(Date.parse(today) - (lookback - 1) * 86400000).toISOString().slice(0, 10)
 
   const { missing } = await findMissingAttendance({
     companyId,
+    warehouseIds,
     from: fromDate,
     to: today,
     includeOffDays: false,
   })
 
-  if (missing.length === 0) return { missing_count: 0, notifications: 0 }
-
-  const todayMissing = missing.filter(m => m.date === today)
-  const historical = missing.filter(m => m.date < today)
-
   let notifications = 0
-  if (todayMissing.length > 0) {
-    const n = await createNotificationsForAdmins({
-      companyId,
-      type: 'missing_attendance_today',
-      title: `${todayMissing.length} unmarked today`,
-      body: `Attendance is still missing for ${todayMissing.length} employee(s) on ${today}.`,
-      payload: { date: today, count: todayMissing.length },
-    })
-    notifications += n
+  const sites = new Set(missing.map(row => row.warehouse_id))
+  for (const site of sites) {
+    const rows = missing.filter(row => row.warehouse_id === site)
+    const todayMissing = rows.filter(row => row.date === today)
+    const historical = rows.length - todayMissing.length
+    for (const [type, count] of [['missing_attendance_today', todayMissing.length], ['missing_attendance_history', historical]] as const) {
+      if (!count) continue
+      notifications += await createNotificationsForAdmins({
+        companyId, type, warehouseId: site, reminderDate: today, pushStats: push,
+        title: type === 'missing_attendance_today' ? 'Unmarked attendance' : 'Historical attendance gaps',
+        body: site
+          ? `${count} working-day gaps at your site. Open Attendance to review.`
+          : `${count} working-day gaps for employees without a site. Open Attendance to review.`,
+        payload: { date: today, count, warehouse_id: site },
+      })
+    }
+    if (!policy.self_attendance_enabled) continue
+    for (const row of todayMissing) {
+      notifications += await notifyEmployee({
+        companyId, employeeId: row.employee_id, type: 'missing_attendance_today',
+        title: 'Mark your attendance', body: 'Your attendance is still unmarked.',
+        payload: { date: today }, push: true, reminderDate: today, pushStats: push,
+      })
+    }
   }
-  if (historical.length > 0) {
-    const n = await createNotificationsForAdmins({
-      companyId,
-      type: 'missing_attendance_history',
-      title: `${historical.length} historical gaps`,
-      body: `${historical.length} working-day gap(s) from ${fromDate} to yesterday.`,
-      payload: { from: fromDate, to: today, count: historical.length },
-    })
-    notifications += n
-  }
-
-  // Notify employees missing today (self-service nudge)
-  const byEmp = new Map<string, number>()
-  for (const row of todayMissing) byEmp.set(row.employee_id, (byEmp.get(row.employee_id) ?? 0) + 1)
-  for (const [employeeId] of byEmp) {
-    await notifyEmployee({
-      companyId,
-      employeeId,
-      type: 'missing_attendance_today',
-      title: 'Mark your attendance',
-      body: `Your attendance for ${today} is not marked yet.`,
-      payload: { date: today },
-      push: true,
-    })
-    notifications += 1
-  }
-
-  return { missing_count: missing.length, notifications }
+  return { missing_count: missing.length, notifications, push }
 }

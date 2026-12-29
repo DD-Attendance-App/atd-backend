@@ -47,7 +47,7 @@ export const payrollAdminRoutes: FastifyPluginAsync = async (app) => {
       tax_id: z.string().max(40).nullish(),
       payslip_footer_note: z.string().max(500).nullish(),
     }).strict().safeParse(req.body)
-    if (!body.success) return reply.code(400).send({ error: body.error.flatten() })
+    if (!body.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const { data: before } = await getDb().from('companies').select('legal_name, business_address').eq('id', company.companyId).maybeSingle()
     const patch = {
       ...body.data,
@@ -268,7 +268,7 @@ export const payrollAdminRoutes: FastifyPluginAsync = async (app) => {
         status: z.enum(['ok']),
       }).passthrough()),
     }).safeParse(req.body)
-    if (!body.success) return reply.code(400).send({ error: body.error.flatten() })
+    if (!body.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const preview = body.data.rows as Awaited<ReturnType<typeof previewEmployeeImport>>
     const result = await commitEmployeeImport(company.companyId, preview)
     await writeAuditLog({
@@ -291,7 +291,7 @@ export const payrollAdminRoutes: FastifyPluginAsync = async (app) => {
       warehouse_id: z.string().uuid().nullable(),
       expected_updated_at: z.record(z.string(), z.string()).optional(),
     }).safeParse(req.body)
-    if (!body.success) return reply.code(400).send({ error: body.error.flatten() })
+    if (!body.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     const { data: wh } = await getDb().from('warehouses').select('id').eq('id', body.data.warehouse_id ?? '').eq('company_id', company.companyId).maybeSingle()
     if (body.data.warehouse_id && !wh) return reply.code(400).send({ error: 'Warehouse not found' })
     let updated = 0
@@ -325,7 +325,7 @@ export const payrollAdminRoutes: FastifyPluginAsync = async (app) => {
         expected: z.string().uuid().nullable().optional(),
       })).min(1),
     }).strict().safeParse(req.body)
-    if (!body.success) return reply.code(400).send({ error: body.error.flatten() })
+    if (!body.success) return reply.code(400).send({ error: 'Check the submitted values.' })
     if (body.data.date_to < body.data.date_from) {
       return reply.code(400).send({ error: 'date_to must be on or after date_from' })
     }

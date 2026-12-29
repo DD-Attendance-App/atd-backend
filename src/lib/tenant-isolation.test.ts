@@ -8,7 +8,7 @@ import {
   userIdsSharingWarehouses,
 } from './tenant-auth.js'
 import { applyCompanyFilter } from './company-scope.js'
-import { canAccessAllWarehouses } from './warehouse-scope.js'
+import { canAccessAllWarehouses, warehouseAllowedForAdmin } from './warehouse-scope.js'
 import type { AdminUser } from '../types/auth.js'
 
 /**
@@ -191,7 +191,23 @@ describe('Phase 1 two-company isolation', () => {
         permissions: [],
       }
       expect(canAccessAllWarehouses(platform)).toBe(true)
+      expect(canAccessAllWarehouses({ ...platform, company_id: CO_A })).toBe(true)
       expect(canAccessAllWarehouses(tenantAdmin)).toBe(false)
+    })
+
+    it('restricts selected-company warehouse access even for platform admins', () => {
+      const platformInA: AdminUser = {
+        id: 'plat',
+        role: 'super_admin',
+        is_super_admin: true,
+        warehouse_ids: [WH_A1],
+        company_ids: [],
+        company_id: CO_A,
+        company_role: null,
+        permissions: [],
+      }
+      expect(warehouseAllowedForAdmin(platformInA, WH_A1)).toBe(true)
+      expect(warehouseAllowedForAdmin(platformInA, WH_B1)).toBe(false)
     })
   })
 })

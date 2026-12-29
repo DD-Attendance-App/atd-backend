@@ -30,3 +30,7 @@ Stored on `monthly_salary.extra_work_amount`. Not derived from attendance.
 ## Advances
 
 Sum of `advance_payments` where `deduct_month` / `deduct_year` match the salary month.
+
+## Workforce hour-based overtime
+
+When workforce overtime payroll mode is not `legacy_status` and an hourly rate is configured, approved overtime hours add `WF_OT_HRS` to the bonus total. On those dates, status-based `ot_fixed` / `per_day_multiply` counts as present so the same day is not paid twice.

@@ -83,7 +83,36 @@ beforeEach(() => {
     monthly_salary: [],
     warehouses: [{ id: 'site', company_id: company }],
   }
-  vi.mocked(getDb).mockReturnValue({ from } as unknown as ReturnType<typeof getDb>)
+  vi.mocked(getDb).mockReturnValue({
+    from,
+    rpc: async (name: string, params: Record<string, unknown>) => {
+      if (name === 'upsert_payroll_month_v1') {
+        const row = {
+          employee_id: params.p_employee_id,
+          company_id: params.p_company_id,
+          month: params.p_month,
+          year: params.p_year,
+          extra_work_amount: params.p_extra_work,
+          other_deductions: params.p_other_deductions,
+          paid_amount: params.p_paid_amount,
+          is_finalized: params.p_is_finalized,
+          ...(params.p_row as Record<string, unknown> ?? {}),
+        }
+        writes.push({ table: 'monthly_salary', row })
+        const i = rows.monthly_salary.findIndex(r =>
+          r.employee_id === row.employee_id && r.month === row.month && r.year === row.year)
+        if (i >= 0) rows.monthly_salary[i] = { ...rows.monthly_salary[i], ...row }
+        else rows.monthly_salary.push(row)
+        return { data: row, error: null }
+      }
+      if (name !== 'reopen_payroll_month_v1') return { data: null, error: { message: 'unknown rpc' } }
+      const row = rows.monthly_salary[0]
+      if (!params.p_expected_updated_at) return { data: null, error: { message: 'Expected payroll revision is required' } }
+      if (row?.updated_at !== params.p_expected_updated_at) return { data: null, error: { message: 'Payroll changed. Reload and try again.' } }
+      row.is_finalized = false
+      return { data: row, error: null }
+    },
+  } as unknown as ReturnType<typeof getDb>)
 })
 
 describe('payroll divisor and protection', () => {
@@ -94,14 +123,37 @@ describe('payroll divisor and protection', () => {
     expect(res.json().salary.totalWorkingDays).toBe(30)
   })
 
+  it('previews payable figures from a draft monthly salary without writing', async () => {
+    const res = await app.inject(`/api/admin/salary/${emp}?month=4&year=2026&monthly_salary=30000`)
+    expect(res.statusCode).toBe(200)
+    expect(res.json().salary.employee.monthly_salary).toBe(30000)
+    expect(res.json().salary.perDay).toBeCloseTo(30000 / 30)
+    expect(writes).toEqual([])
+  })
+
+  it('does not preview a different base salary after the month is finalized', async () => {
+    rows.monthly_salary = [{
+      employee_id: emp, company_id: company, month: 4, year: 2026,
+      is_finalized: true, updated_at: '2026-04-01T00:00:00.000Z',
+      extra_work_amount: 0, other_deductions: 0, paid_amount: 0,
+    }]
+    const res = await app.inject(`/api/admin/salary/${emp}?month=4&year=2026&monthly_salary=30000`)
+    expect(res.statusCode).toBe(200)
+    expect(res.json().salary.employee.monthly_salary).toBe(26000)
+  })
+
   it('rejects save when payroll is finalized', async () => {
     rows.monthly_salary = [{
       employee_id: emp, company_id: company, month: 4, year: 2026,
       is_finalized: true, updated_at: '2026-04-01T00:00:00.000Z',
     }]
+    const view = await app.inject(`/api/admin/salary/${emp}?month=4&year=2026`)
     const res = await app.inject({
       method: 'POST', url: `/api/admin/salary/${emp}`,
-      payload: { ...period, extra_work_amount: 0, other_deductions: 0, paid_amount: 0 },
+      payload: {
+        ...period, extra_work_amount: 0, other_deductions: 0, paid_amount: 0,
+        expected_payroll_preview_fingerprint: view.json().salary.payrollPreviewFingerprint,
+      },
     })
     expect(res.statusCode).toBe(409)
     expect(writes).toEqual([])
@@ -137,6 +189,7 @@ describe('payroll divisor and protection', () => {
       payload: {
         ...period, extra_work_amount: 0, other_deductions: 0, paid_amount: 100,
         expected_saved_at: '2026-04-01T00:00:00.000Z',
+        expected_payroll_preview_fingerprint: 'preview',
       },
     })
     expect(res.statusCode).toBe(409)
@@ -146,11 +199,39 @@ describe('payroll divisor and protection', () => {
   it('finalizes with a fresh upsert', async () => {
     const res = await app.inject({
       method: 'POST', url: `/api/admin/salary/${emp}/finalize`,
-      payload: { ...period, extra_work_amount: 0, other_deductions: 0, paid_amount: 500 },
+      payload: {
+        ...period, extra_work_amount: 0, other_deductions: 0, paid_amount: 500,
+        expected_payroll_preview_fingerprint: (await app.inject(`/api/admin/salary/${emp}?month=4&year=2026`)).json().salary.payrollPreviewFingerprint,
+      },
     })
     expect(res.statusCode).toBe(200)
     expect(res.json().salary.isFinalized).toBe(true)
     expect(writes.some(w => w.table === 'monthly_salary' && w.row.is_finalized === true)).toBe(true)
+  })
+
+  it('requires an expected revision before reopening payroll', async () => {
+    rows.monthly_salary = [{
+      employee_id: emp, company_id: company, month: 4, year: 2026,
+      is_finalized: true, updated_at: '2026-04-01T00:00:00.000Z', payable_amount: 900,
+    }]
+    const missing = await app.inject({
+      method: 'POST', url: `/api/admin/salary/${emp}/unfinalize`,
+      payload: { ...period, reason: 'correction' },
+    })
+    expect(missing.statusCode).toBe(400)
+    expect(missing.json().error).toMatch(/revision is required/i)
+    const stale = await app.inject({
+      method: 'POST', url: `/api/admin/salary/${emp}/unfinalize`,
+      payload: { ...period, reason: 'correction', expected_updated_at: '2026-03-01T00:00:00.000Z' },
+    })
+    expect(stale.statusCode).toBe(409)
+    const opened = await app.inject({
+      method: 'POST', url: `/api/admin/salary/${emp}/unfinalize`,
+      payload: { ...period, reason: 'correction', expected_updated_at: '2026-04-01T00:00:00.000Z' },
+    })
+    expect(opened.statusCode).toBe(200)
+    expect(rows.monthly_salary[0].payable_amount).toBe(900)
+    expect(rows.monthly_salary[0].is_finalized).toBe(false)
   })
 
   it('blocks advance insert on a finalized month', async () => {

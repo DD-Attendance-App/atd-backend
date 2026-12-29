@@ -2,7 +2,8 @@ import type { FastifyPluginAsync } from 'fastify'
 import { z } from 'zod'
 import { getDb } from '../db/supabase.js'
 import { loadCompanySalaryWorkingDays } from '../services/salary.js'
-import { hashPin, isValidPinFormat } from '../lib/pin.js'
+import { hashPin, isValidPinFormat, normalizePinInput } from '../lib/pin.js'
+import { applyEmployeeChangeAndRevoke } from '../lib/employee-session.js'
 import { assertEmployeeWarehouseAccess, assertWarehouseAccess, resolveWarehouseFilter } from '../lib/warehouse-scope.js'
 import { adminActor, writeAuditLog } from '../services/audit-log.js'
 
@@ -18,7 +19,7 @@ const upsertSchema = z.object({
   exit_date: z.string().min(8).optional().nullable(),
   last_working_day: z.string().min(8).optional().nullable(),
   is_active: z.boolean().optional(),
-  pin: z.string().optional().nullable(),
+  pin: z.union([z.string(), z.number()]).optional().nullable(),
   warehouse_id: z.string().uuid().optional().nullable(),
 })
 
@@ -123,10 +124,11 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
     preHandler: [app.requirePermission('employees:edit')],
   }, async (req, reply) => {
     const parsed = upsertSchema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     const body = parsed.data
-    if (body.pin != null && body.pin !== '' && !isValidPinFormat(body.pin)) {
+    const pin = body.pin == null || String(body.pin).trim() === '' ? '' : normalizePinInput(body.pin)
+    if (pin && !isValidPinFormat(pin)) {
       return reply.code(400).send({ error: 'PIN must be 4–6 digits' })
     }
     if (!assertWarehouseAccess(req, reply, body.warehouse_id ?? null)) return
@@ -148,7 +150,7 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
       warehouse_id: body.warehouse_id ?? null,
     }
     if (req.admin?.company_id) row.company_id = req.admin.company_id
-    if (body.pin) row.login_pin = await hashPin(body.pin)
+    if (pin) row.login_pin = await hashPin(pin)
 
     const { data, error } = await getDb()
       .from('employees')
@@ -158,7 +160,7 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
 
     if (error) {
       const msg = error.message || ''
-      if (body.pin && /value too long|character varying/i.test(msg)) {
+      if (pin && /value too long|character varying/i.test(msg)) {
         return reply.code(400).send({
           error: 'PIN column is too small for hashed PIN. Run docs/schema/compat-legacy-db.sql in Supabase (ALTER login_pin TYPE TEXT), then retry.',
         })
@@ -237,10 +239,11 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
     const access = await assertEmployeeWarehouseAccess(req, reply, id)
     if (!access.ok) return
     const parsed = upsertSchema.partial().safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     const body = parsed.data
-    if (body.pin != null && body.pin !== '' && !isValidPinFormat(body.pin)) {
+    const pin = body.pin == null || String(body.pin).trim() === '' ? '' : normalizePinInput(body.pin)
+    if (pin && !isValidPinFormat(pin)) {
       return reply.code(400).send({ error: 'PIN must be 4–6 digits' })
     }
     if (body.warehouse_id !== undefined) {
@@ -274,7 +277,7 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
       patch.monthly_salary = body.monthly_salary
       patch.per_day_rate = Math.round((body.monthly_salary / divisor) * 100) / 100
     }
-    if (body.pin) patch.login_pin = await hashPin(body.pin)
+    if (pin) patch.login_pin = await hashPin(pin)
 
     const companyId = access.company_id
     const { data: before } = companyId
@@ -282,22 +285,25 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
         .eq('id', id).eq('company_id', companyId).maybeSingle()
       : { data: null }
 
-    const { data, error } = await getDb()
-      .from('employees')
-      .update(patch)
-      .eq('id', id)
-      .select(EMP_SELECT)
-      .maybeSingle()
-
-    if (error) {
-      const msg = error.message || ''
-      if (body.pin && /value too long|character varying/i.test(msg)) {
+    const revoke = Boolean(pin || body.is_active === false || body.is_active === true)
+    const changed = await applyEmployeeChangeAndRevoke(id, companyId, patch, revoke)
+    if (changed.error) {
+      const msg = changed.error
+      if (pin && /value too long|character varying/i.test(msg)) {
         return reply.code(400).send({
           error: 'PIN column is too small for hashed PIN. Run docs/schema/compat-legacy-db.sql in Supabase (ALTER login_pin TYPE TEXT), then retry.',
         })
       }
+      if (changed.status === 404 || msg === 'Not found') return reply.code(404).send({ error: 'Not found' })
+      if (/v24 migration/i.test(msg)) return reply.code(503).send({ error: msg })
       return reply.code(400).send({ error: msg })
     }
+    const { data, error } = await getDb()
+      .from('employees')
+      .select(EMP_SELECT)
+      .eq('id', id)
+      .maybeSingle()
+    if (error) return reply.code(400).send({ error: error.message })
     if (!data) return reply.code(404).send({ error: 'Not found' })
     const actor = adminActor(req)
     const auditNew = { ...patch }
@@ -323,31 +329,32 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
     const access = await assertEmployeeWarehouseAccess(req, reply, id)
     if (!access.ok) return
     const parsed = archiveSchema.safeParse(req.body ?? {})
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     const now = new Date().toISOString()
     // Keep login_pin as-is: legacy DBs often have NOT NULL on login_pin.
     // Employee auth already rejects is_active=false, so PIN cannot be used.
-    const { data, error } = await getDb()
-      .from('employees')
-      .update({
-        is_active: false,
-        archive_reason: parsed.data.reason,
-        archived_at: now,
-        updated_at: now,
-      })
-      .eq('id', id)
-      .select(EMP_SELECT)
-      .maybeSingle()
-
-    if (error) {
-      if (missingArchiveColumn(error.message)) {
+    const changed = await applyEmployeeChangeAndRevoke(id, access.company_id, {
+      is_active: false,
+      archive_reason: parsed.data.reason,
+      archived_at: now,
+    }, true)
+    if (changed.error) {
+      if (missingArchiveColumn(changed.error)) {
         return reply.code(400).send({
           error: 'Run migrations/v6-employee-archive.sql in Supabase first (archive_reason / archived_at).',
         })
       }
-      return reply.code(400).send({ error: error.message })
+      if (changed.status === 404 || changed.error === 'Not found') return reply.code(404).send({ error: 'Not found' })
+      if (/v24 migration/i.test(changed.error)) return reply.code(503).send({ error: changed.error })
+      return reply.code(400).send({ error: changed.error })
     }
+    const { data, error } = await getDb()
+      .from('employees')
+      .select(EMP_SELECT)
+      .eq('id', id)
+      .maybeSingle()
+    if (error) return reply.code(400).send({ error: error.message })
     if (!data) return reply.code(404).send({ error: 'Not found' })
     const actor = adminActor(req)
     await writeAuditLog({
@@ -370,26 +377,27 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
     const access = await assertEmployeeWarehouseAccess(req, reply, id)
     if (!access.ok) return
 
-    const { data, error } = await getDb()
-      .from('employees')
-      .update({
-        is_active: true,
-        archive_reason: null,
-        archived_at: null,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', id)
-      .select(EMP_SELECT)
-      .maybeSingle()
-
-    if (error) {
-      if (missingArchiveColumn(error.message)) {
+    const changed = await applyEmployeeChangeAndRevoke(id, access.company_id, {
+      is_active: true,
+      archive_reason: null,
+      archived_at: null,
+    }, true)
+    if (changed.error) {
+      if (missingArchiveColumn(changed.error)) {
         return reply.code(400).send({
           error: 'Run migrations/v6-employee-archive.sql in Supabase first (archive_reason / archived_at).',
         })
       }
-      return reply.code(400).send({ error: error.message })
+      if (changed.status === 404 || changed.error === 'Not found') return reply.code(404).send({ error: 'Not found' })
+      if (/v24 migration/i.test(changed.error)) return reply.code(503).send({ error: changed.error })
+      return reply.code(400).send({ error: changed.error })
     }
+    const { data, error } = await getDb()
+      .from('employees')
+      .select(EMP_SELECT)
+      .eq('id', id)
+      .maybeSingle()
+    if (error) return reply.code(400).send({ error: error.message })
     if (!data) return reply.code(404).send({ error: 'Not found' })
     const actor = adminActor(req)
     await writeAuditLog({
@@ -417,7 +425,7 @@ export const employeeRoutes: FastifyPluginAsync = async (app) => {
       })),
     })
     const parsed = schema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
 
     const db = getDb()
     await db.from('employee_type_overrides').delete().eq('employee_id', id)

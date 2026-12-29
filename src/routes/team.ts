@@ -4,6 +4,7 @@ import { env } from '../config.js'
 import { getDb } from '../db/supabase.js'
 import { mapProfileRoleToCompany } from '../lib/company-roles.js'
 import {
+  canAssignRole,
   userIdsSharingCompanies,
   userIdsSharingWarehouses,
 } from '../lib/tenant-auth.js'
@@ -36,19 +37,45 @@ async function cleanupCreatedUser(db: DbClient, userId: string) {
 
 /**
  * P1-C07: warehouse_members require an active company_members row for the warehouse company.
- * Establish company membership before warehouse assignment.
+ * Create membership for new users only. Never reactivate a suspended member.
  */
 async function ensureActiveCompanyMembership(
   db: DbClient,
-  opts: { userId: string; companyId: string; role: string },
-): Promise<{ ok: true } | { ok: false; error: string }> {
+  opts: { userId: string; companyId: string; role: string; createOnly?: boolean },
+): Promise<{ ok: true } | { ok: false; error: string; status?: number }> {
   const role = companyMemberRoleFromProfile(opts.role)
-  const { error } = await db.from('company_members').upsert({
+  const existing = await db.from('company_members')
+    .select('user_id, role, is_active')
+    .eq('user_id', opts.userId)
+    .eq('company_id', opts.companyId)
+    .maybeSingle()
+  if (existing.error && !isMissingRelation(existing.error.message)) {
+    return { ok: false, error: existing.error.message }
+  }
+  if (existing.data) {
+    if (existing.data.is_active === false) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'This member is suspended in the selected company. Reactivate them before changing access.',
+      }
+    }
+    if (opts.createOnly) return { ok: true }
+    const { error } = await db.from('company_members')
+      .update({ role })
+      .eq('user_id', opts.userId)
+      .eq('company_id', opts.companyId)
+      .eq('is_active', true)
+    if (error) return { ok: false, error: error.message }
+    return { ok: true }
+  }
+
+  const { error } = await db.from('company_members').insert({
     company_id: opts.companyId,
     user_id: opts.userId,
     role,
     is_active: true,
-  }, { onConflict: 'company_id,user_id' })
+  })
 
   if (error) {
     if (isMissingRelation(error.message)) {
@@ -60,6 +87,24 @@ async function ensureActiveCompanyMembership(
     return { ok: false, error: error.message }
   }
   return { ok: true }
+}
+
+async function requireActiveCompanyMember(
+  db: DbClient,
+  userId: string,
+  companyId: string,
+): Promise<{ ok: true; role: string } | { ok: false; status: number; error: string }> {
+  const { data, error } = await db.from('company_members')
+    .select('user_id, role, is_active')
+    .eq('user_id', userId)
+    .eq('company_id', companyId)
+    .maybeSingle()
+  if (error) return { ok: false, status: 503, error: 'Could not verify company membership.' }
+  if (!data) return { ok: false, status: 403, error: 'User is not a member of this company' }
+  if (data.is_active === false) {
+    return { ok: false, status: 409, error: 'This member is suspended in the selected company.' }
+  }
+  return { ok: true, role: String(data.role ?? '') }
 }
 
 async function resolveWarehouseCompanyId(
@@ -239,11 +284,7 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
         return reply.code(500).send({ error: whCo.error })
       }
       if (whCo.companyId) {
-        if (
-          companyId
-          && !canAccessAllWarehouses(admin)
-          && whCo.companyId !== companyId
-        ) {
+        if (companyId && whCo.companyId !== companyId) {
           return reply.code(403).send({ error: 'Forbidden — warehouse belongs to another company' })
         }
         companyId = whCo.companyId
@@ -361,11 +402,15 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
       is_active: z.boolean().optional(),
     })
     const parsed = schema.safeParse(req.body)
-    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() })
+    if (!parsed.success) return reply.code(400).send({ error: 'Check the user details and try again.' })
 
     const body = parsed.data
     const db = getDb()
     const admin = req.admin!
+
+    if (!admin.company_id) {
+      return reply.code(403).send({ error: 'Select a company first. Team updates are company-scoped.' })
+    }
 
     const { data: target } = await db
       .from('user_profiles')
@@ -379,7 +424,17 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
       return reply.code(403).send({ error: 'Cannot modify a platform administrator' })
     }
 
-    // Target must share a warehouse with caller (unless platform admin)
+    const { data: membership, error: memErr } = await db
+      .from('company_members')
+      .select('user_id, company_id, role, is_active')
+      .eq('user_id', id)
+      .eq('company_id', admin.company_id)
+      .maybeSingle()
+    if (memErr) return reply.code(503).send({ error: 'Could not verify company membership.' })
+    if (!membership && id !== admin.id) {
+      return reply.code(403).send({ error: 'User is not a member of this company' })
+    }
+
     if (!canAccessAllWarehouses(admin)) {
       const { data: shared } = await db
         .from('warehouse_members')
@@ -391,40 +446,70 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
       }
     }
 
-    if (body.password) {
-      const { error: pwErr } = await db.auth.admin.updateUserById(id, { password: body.password })
-      if (pwErr) return reply.code(400).send({ error: pwErr.message })
-    }
+    const { data: otherMemberships, error: otherErr } = await db
+      .from('company_members')
+      .select('company_id, is_active')
+      .eq('user_id', id)
+    if (otherErr) return reply.code(503).send({ error: 'Could not verify company membership.' })
+    const otherCompanies = (otherMemberships ?? []).filter(row =>
+      row.company_id !== admin.company_id && row.is_active !== false)
 
-    const patch: Record<string, unknown> = {}
-    if (body.display_name !== undefined) patch.display_name = body.display_name
-    if (body.is_active !== undefined) patch.is_active = body.is_active
-    if (body.role) {
-      patch.role = body.role
-      patch.is_super_admin = false
+    if (body.password && otherCompanies.length) {
+      return reply.code(403).send({
+        error: 'This account belongs to another company. Password reset is not available here.',
+      })
     }
-
-    if (Object.keys(patch).length) {
-      let { error } = await db.from('user_profiles').update(patch).eq('id', id)
-      if (error && /column .* does not exist/i.test(error.message)) {
-        const minimal: Record<string, unknown> = {}
-        if (body.role) minimal.role = body.role
-        if (body.display_name !== undefined) minimal.display_name = body.display_name
-        const retry = await db.from('user_profiles').update(minimal).eq('id', id)
-        error = retry.error
+    if (body.display_name !== undefined && otherCompanies.length) {
+      return reply.code(403).send({
+        error: 'This account belongs to another company. Profile details cannot be changed here.',
+      })
+    }
+    if (body.role && membership?.is_active === false && body.is_active !== true) {
+      return reply.code(409).send({
+        error: 'This member is suspended in the selected company. Reactivate them before changing the role.',
+      })
+    }
+    if (body.role && !admin.is_super_admin) {
+      const actorRole = admin.company_role || ''
+      if (!canAssignRole(actorRole, body.role)) {
+        return reply.code(403).send({ error: 'You cannot assign that role.' })
       }
+    }
+
+    if (body.is_active !== undefined) {
+      const { error: activeErr } = await db.from('company_members')
+        .update({ is_active: body.is_active })
+        .eq('user_id', id)
+        .eq('company_id', admin.company_id)
+      if (activeErr) return reply.code(500).send({ error: 'Could not update company access.' })
+    }
+
+    if (body.display_name !== undefined) {
+      const { error } = await db.from('user_profiles').update({ display_name: body.display_name }).eq('id', id)
       if (error) return reply.code(500).send({ error: error.message })
     }
 
-    if (body.role && admin.company_id) {
-      await ensureActiveCompanyMembership(db, {
+    if (body.role) {
+      const membershipWrite = await ensureActiveCompanyMembership(db, {
         userId: id,
         companyId: admin.company_id,
         role: body.role,
       })
+      if (!membershipWrite.ok) {
+        return reply.code(membershipWrite.status ?? 503).send({ error: membershipWrite.error })
+      }
     }
 
-    return { success: true }
+    if (body.password) {
+      const { error: pwErr } = await db.auth.admin.updateUserById(id, { password: body.password })
+      if (pwErr) {
+        return reply.code(503).send({
+          error: 'Company membership was updated, but the password change failed. Retry the password reset.',
+        })
+      }
+    }
+
+    return { success: true, scope: 'company', company_id: admin.company_id }
   })
 
   app.delete('/api/admin/team/users/:id', {
@@ -531,30 +616,14 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
     if (whCo.error) return reply.code(500).send({ error: whCo.error })
 
     const companyId = whCo.companyId ?? admin.company_id
-    if (companyId) {
-      if (
-        admin.company_id
-        && !canAccessAllWarehouses(admin)
-        && companyId !== admin.company_id
-      ) {
-        return reply.code(403).send({ error: 'Forbidden — warehouse belongs to another company' })
-      }
-
-      const { data: profile } = await db
-        .from('user_profiles')
-        .select('id, role')
-        .eq('id', user_id)
-        .maybeSingle()
-      const profileRole = (profile?.role as string | undefined) ?? role
-      const companyOk = await ensureActiveCompanyMembership(db, {
-        userId: user_id,
-        companyId,
-        role: profileRole,
-      })
-      if (!companyOk.ok) {
-        return reply.code(400).send({ error: companyOk.error })
-      }
+    if (!companyId) {
+      return reply.code(403).send({ error: 'Select a company first. Team updates are company-scoped.' })
     }
+    if (admin.company_id && companyId !== admin.company_id) {
+      return reply.code(403).send({ error: 'Forbidden — warehouse belongs to another company' })
+    }
+    const member = await requireActiveCompanyMember(db, user_id, companyId)
+    if (!member.ok) return reply.code(member.status).send({ error: member.error })
 
     const { error } = await db
       .from('warehouse_members')
@@ -593,6 +662,9 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
     }
 
     const admin = req.admin!
+    if (!admin.company_id) {
+      return reply.code(403).send({ error: 'Select a company first. Team updates are company-scoped.' })
+    }
     if (!canAccessAllWarehouses(admin) && parsed.data.user_id !== admin.id) {
       const { data: shared } = await getDb()
         .from('warehouse_members')
@@ -614,30 +686,22 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
       return reply.code(403).send({ error: 'Cannot change platform administrator via company team API' })
     }
 
-    let { error } = await getDb()
-      .from('user_profiles')
-      .update({ role: parsed.data.role, is_super_admin: false })
-      .eq('id', parsed.data.user_id)
-
-    if (error && /is_super_admin|column .* does not exist/i.test(error.message)) {
-      const retry = await getDb()
-        .from('user_profiles')
-        .update({ role: parsed.data.role })
-        .eq('id', parsed.data.user_id)
-      error = retry.error
+    const member = await requireActiveCompanyMember(getDb(), parsed.data.user_id, admin.company_id)
+    if (!member.ok) return reply.code(member.status).send({ error: member.error })
+    if (!admin.is_super_admin && !canAssignRole(admin.company_role || '', parsed.data.role)) {
+      return reply.code(403).send({ error: 'You cannot assign that role.' })
     }
 
-    if (error) return reply.code(500).send({ error: error.message })
-
-    if (admin.company_id) {
-      await ensureActiveCompanyMembership(getDb(), {
-        userId: parsed.data.user_id,
-        companyId: admin.company_id,
-        role: parsed.data.role,
-      })
+    const membershipWrite = await ensureActiveCompanyMembership(getDb(), {
+      userId: parsed.data.user_id,
+      companyId: admin.company_id,
+      role: parsed.data.role,
+    })
+    if (!membershipWrite.ok) {
+      return reply.code(membershipWrite.status ?? 503).send({ error: membershipWrite.error })
     }
 
-    return { success: true }
+    return { success: true, scope: 'company', company_id: admin.company_id }
   })
 
   app.delete('/api/admin/team', {
@@ -651,7 +715,18 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
     if (!parsed.success) return reply.code(400).send({ error: 'user_id and warehouse_id required' })
     if (!assertWarehouseAccess(req, reply, parsed.data.warehouse_id)) return
 
-    const { error } = await getDb()
+    const admin = req.admin!
+    const db = getDb()
+    const whCo = await resolveWarehouseCompanyId(db, parsed.data.warehouse_id)
+    if (whCo.error === 'Warehouse not found') {
+      return reply.code(404).send({ error: 'Warehouse not found' })
+    }
+    if (whCo.error) return reply.code(500).send({ error: whCo.error })
+    if (admin.company_id && whCo.companyId && whCo.companyId !== admin.company_id) {
+      return reply.code(403).send({ error: 'Forbidden — warehouse belongs to another company' })
+    }
+
+    const { error } = await db
       .from('warehouse_members')
       .delete()
       .eq('user_id', parsed.data.user_id)
@@ -677,16 +752,41 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
     }
     const rows: Row[] = []
 
-    const [{ data: profiles, error: pErr }, { data: companyMem, error: cErr }, { data: whMem, error: wErr }] =
-      await Promise.all([
-        db.from('user_profiles').select('id, email, display_name, role, is_active'),
-        db.from('company_members').select('user_id, company_id, is_active'),
-        db.from('warehouse_members').select('user_id, warehouse_id'),
-      ])
+    if (!admin.is_super_admin && !admin.company_id) {
+      return reply.code(403).send({ error: 'Select a company first.' })
+    }
 
-    if (pErr) return reply.code(500).send({ error: pErr.message })
+    const companyWarehouses = admin.is_super_admin
+      ? null
+      : await db.from('warehouses').select('id').eq('company_id', admin.company_id!)
+    if (companyWarehouses?.error) return reply.code(503).send({ error: 'Could not verify company sites.' })
+    const companyWarehouseIds = (companyWarehouses?.data ?? []).map(row => row.id as string)
+
+    const [{ data: companyMem, error: cErr }, { data: whMem, error: wErr }] = await Promise.all([
+      admin.is_super_admin
+        ? db.from('company_members').select('user_id, company_id, is_active')
+        : db.from('company_members').select('user_id, company_id, is_active').eq('company_id', admin.company_id!),
+      admin.is_super_admin
+        ? db.from('warehouse_members').select('user_id, warehouse_id')
+        : companyWarehouseIds.length
+          ? db.from('warehouse_members').select('user_id, warehouse_id').in('warehouse_id', companyWarehouseIds)
+          : Promise.resolve({ data: [] as Array<{ user_id: string; warehouse_id: string }>, error: null }),
+    ])
+
     if (cErr && !isMissingRelation(cErr.message)) return reply.code(500).send({ error: cErr.message })
     if (wErr) return reply.code(500).send({ error: wErr.message })
+
+    const scopedUserIds = [...new Set([
+      ...(companyMem ?? []).map(m => m.user_id as string),
+      ...(whMem ?? []).map(m => m.user_id as string),
+    ])]
+    const profileQuery = db.from('user_profiles').select('id, email, display_name, role, is_active')
+    const { data: profiles, error: pErr } = admin.is_super_admin
+      ? await profileQuery
+      : scopedUserIds.length
+        ? await profileQuery.in('id', scopedUserIds)
+        : { data: [], error: null }
+    if (pErr) return reply.code(500).send({ error: pErr.message })
 
     const activeCompanyUsers = new Set(
       (companyMem ?? []).filter(m => m.is_active !== false).map(m => m.user_id as string),
@@ -699,7 +799,7 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
       const id = p.id as string
       const inCompany = activeCompanyUsers.has(id)
       const inWarehouse = warehouseUsers.has(id)
-      if (!inCompany && !inWarehouse) {
+      if (admin.is_super_admin && !inCompany && !inWarehouse) {
         rows.push({
           id,
           email: (p.email as string | null) ?? null,
@@ -718,26 +818,28 @@ export const teamRoutes: FastifyPluginAsync = async (app) => {
       }
     }
 
-    let page = 1
-    for (let scanned = 0; scanned < 2000; scanned += 200) {
-      const { data: authPage, error: authErr } = await db.auth.admin.listUsers({ page, perPage: 200 })
-      if (authErr) {
-        req.log.warn({ err: authErr.message }, 'auth orphan scan skipped')
-        break
-      }
-      for (const u of authPage.users ?? []) {
-        if (!profileIds.has(u.id)) {
-          rows.push({
-            id: u.id,
-            email: u.email ?? null,
-            display_name: null,
-            kind: 'auth_without_profile',
-            detail: 'Supabase Auth user without user_profiles row',
-          })
+    if (admin.is_super_admin) {
+      let page = 1
+      for (let scanned = 0; scanned < 2000; scanned += 200) {
+        const { data: authPage, error: authErr } = await db.auth.admin.listUsers({ page, perPage: 200 })
+        if (authErr) {
+          req.log.warn({ err: authErr.message }, 'auth orphan scan skipped')
+          break
         }
+        for (const u of authPage.users ?? []) {
+          if (!profileIds.has(u.id)) {
+            rows.push({
+              id: u.id,
+              email: u.email ?? null,
+              display_name: null,
+              kind: 'auth_without_profile',
+              detail: 'Supabase Auth user without user_profiles row',
+            })
+          }
+        }
+        if ((authPage.users ?? []).length < 200) break
+        page += 1
       }
-      if ((authPage.users ?? []).length < 200) break
-      page += 1
     }
 
     return {

@@ -47,7 +47,10 @@ export async function runForward(db,files,candidate,pass,abortExpected) {
   await db.query(`INSERT INTO public.employee_type_overrides(employee_id,type_code,override_amount,override_multiplier)
     VALUES ($1,'P',0,0),($2,'P',22.50,1.25)`,[e1,eB])
   const compat=candidate.compat ? await import('./compatibility.mjs') : null
-  if (compat) await compat.fixture(db)
+  if (compat) {
+    await compat.hostedAttendanceShape(db)
+    await compat.fixture(db)
+  }
   const layout=compat ? await compat.snapshotLayout(db) : null
   const before=await snapshot(db)
   assert.deepEqual(before.versions.map(row=>row.version),['v7','v7b'])
