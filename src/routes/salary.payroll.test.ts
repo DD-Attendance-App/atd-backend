@@ -241,7 +241,11 @@ describe('payroll divisor and protection', () => {
     const res = await app.inject({
       method: 'POST', url: '/api/admin/advances',
       payload: {
-        employee_id: emp, amount: 100, deduct_month: 4, deduct_year: 2026,
+        employee_id: emp,
+        amount: 100,
+        deduct_month: 4,
+        deduct_year: 2026,
+        operation_key: '11111111-1111-4111-8111-111111111111',
       },
     })
     expect(res.statusCode).toBe(409)

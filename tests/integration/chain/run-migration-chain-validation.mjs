@@ -46,6 +46,7 @@ const NUMBERED = [
   'v23-platform-mfa-audit.sql',
   'v24-employee-change-revoke.sql',
   'v25-expense-operation-idempotency.sql',
+  'v26-advance-operation-idempotency.sql',
   'v7b-pre-override-fk-bridge.sql',
 ]
 
@@ -101,7 +102,7 @@ async function main() {
 
   const present = fs.readdirSync(migrationsDir).filter(name => /^v\d/.test(name) && name.endsWith('.sql')).sort()
   assert.deepEqual(present, [...NUMBERED].sort())
-  pass('Numbered migration inventory matches v4 through v25 plus the v7b, v8b, and v18b bridges')
+  pass('Numbered migration inventory matches v4 through v26 plus the v7b, v8b, and v18b bridges')
 
   await withCluster(async (cluster) => {
     const db = await openDb(cluster, 'chain_')
@@ -158,8 +159,9 @@ async function main() {
         'v23-platform-mfa-audit.sql',
         'v24-employee-change-revoke.sql',
         'v25-expense-operation-idempotency.sql',
+        'v26-advance-operation-idempotency.sql',
       ])
-      pass('Clean upgrade from the v7b baseline through v25 without hidden application-schema fixture DDL')
+      pass('Clean upgrade from the v7b baseline through v26 without hidden application-schema fixture DDL')
 
       const versions = await db.query(`SELECT version FROM public.atd_schema_version ORDER BY version`)
       const recorded = versions.rows.map(row => row.version)
@@ -262,7 +264,15 @@ async function main() {
         `SELECT 1 FROM public.atd_schema_version WHERE version = 'v25-expense-operation-idempotency'`,
       )
       assert.equal(recordedV25.rowCount, 1)
-      pass('Fresh install recorded v18b and v25')
+      const recordedV26 = await db.query(
+        `SELECT 1 FROM public.atd_schema_version WHERE version = 'v26-advance-operation-idempotency'`,
+      )
+      assert.equal(recordedV26.rowCount, 1)
+      const advanceOp = await db.query(
+        `SELECT proname FROM pg_proc WHERE proname = 'create_advance_payment_idempotent_v1'`,
+      )
+      assert.equal(advanceOp.rowCount, 1)
+      pass('Fresh install recorded v18b, v25, and v26 advance idempotency')
     } finally {
       await db.end()
     }

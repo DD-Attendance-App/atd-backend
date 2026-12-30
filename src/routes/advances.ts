@@ -2,6 +2,15 @@ import type { FastifyPluginAsync } from 'fastify'
 import { z } from 'zod'
 import { getDb } from '../db/supabase.js'
 import { applyAdminCompanyEq, assertEmployeeWarehouseAccess } from '../lib/warehouse-scope.js'
+import {
+  advanceCreateFingerprint,
+  CLIENT_UPDATE_REQUIRED_BODY,
+  createAdvancePaymentIdempotent,
+  listRecoverablePayrollOperations,
+  lookupPayrollAdvanceOperations,
+  payrollOperationHttpError,
+} from '../lib/payroll-operations.js'
+import { requireOperationKey } from '../lib/expense-operations.js'
 import { payrollWriteHttpError } from '../lib/payroll-conflict.js'
 import { loadPayrollMonthRow } from '../services/payroll-guard.js'
 import { adminActor, writeAuditLog } from '../services/audit-log.js'
@@ -46,9 +55,34 @@ export const advanceRoutes: FastifyPluginAsync = async (app) => {
     return { advances: data ?? [] }
   })
 
+  app.get('/api/admin/advances/operations', {
+    preHandler: [app.requirePermission('salary:view')],
+  }, async (req, reply) => {
+    const q = req.query as { employee_id?: string; fingerprint?: string }
+    if (!q.employee_id) return reply.code(400).send({ error: 'Employee is required.' })
+    const access = await assertEmployeeWarehouseAccess(req, reply, q.employee_id)
+    if (!access.ok) return
+    const companyId = req.admin!.company_id
+    if (!companyId) return reply.code(403).send({ error: 'Company access required' })
+
+    const listed = q.fingerprint
+      ? await lookupPayrollAdvanceOperations(companyId, q.employee_id, q.fingerprint)
+      : await listRecoverablePayrollOperations(companyId, q.employee_id)
+    if (listed.error) {
+      const mapped = payrollOperationHttpError(listed.error)
+      if (mapped) return reply.code(mapped.status).send(mapped.body)
+      return reply.code(500).send({ error: listed.error.message })
+    }
+    return { operations: listed.data ?? [] }
+  })
+
   app.post('/api/admin/advances', {
     preHandler: [app.requirePermission('salary:edit')],
   }, async (req, reply) => {
+    const raw = req.body as Record<string, unknown>
+    if (!raw?.operation_key) {
+      return reply.code(400).send(CLIENT_UPDATE_REQUIRED_BODY)
+    }
     const schema = z.object({
       employee_id: z.string().uuid(),
       amount: z.number().positive(),
@@ -56,6 +90,7 @@ export const advanceRoutes: FastifyPluginAsync = async (app) => {
       description: z.string().optional().nullable(),
       deduct_month: z.number().int().min(1).max(12),
       deduct_year: z.number().int().min(2000),
+      operation_key: z.string().uuid(),
     })
     const parsed = schema.safeParse(req.body)
     if (!parsed.success) return reply.code(400).send({ error: 'Check the submitted values.' })
@@ -75,20 +110,38 @@ export const advanceRoutes: FastifyPluginAsync = async (app) => {
       return reply.code(409).send({ error: 'Finalized payroll cannot be changed. Reopen the month first.' })
     }
 
-    const { data, error } = await getDb()
-      .from('advance_payments')
-      .insert({
-        ...parsed.data,
-        company_id: companyId,
-        date: parsed.data.date ?? new Date().toISOString().slice(0, 10),
+    let data: Record<string, unknown>
+    try {
+      const date = parsed.data.date ?? new Date().toISOString().slice(0, 10)
+      const operationKey = requireOperationKey(parsed.data.operation_key)
+      const fingerprint = advanceCreateFingerprint({
+        employee_id: parsed.data.employee_id,
+        amount: parsed.data.amount,
+        date,
+        description: parsed.data.description,
+        deduct_month: parsed.data.deduct_month,
+        deduct_year: parsed.data.deduct_year,
       })
-      .select('*')
-      .single()
-
-    if (error) {
-      const mapped = payrollWriteHttpError(error)
+      data = await createAdvancePaymentIdempotent({
+        companyId,
+        operationKey,
+        fingerprint,
+        employeeId: parsed.data.employee_id,
+        amount: parsed.data.amount,
+        date,
+        description: parsed.data.description,
+        deductMonth: parsed.data.deduct_month,
+        deductYear: parsed.data.deduct_year,
+      })
+    } catch (error) {
+      const statusCode = (error as { statusCode?: number }).statusCode
+      const message = error instanceof Error ? error.message : 'Advance could not be saved'
+      if (statusCode) return reply.code(statusCode).send({ error: message })
+      const mapped = payrollOperationHttpError(error as { message?: string })
       if (mapped) return reply.code(mapped.status).send(mapped.body)
-      return reply.code(400).send({ error: error.message })
+      const legacy = payrollWriteHttpError(error as { message?: string })
+      if (legacy) return reply.code(legacy.status).send(legacy.body)
+      return reply.code(400).send({ error: message })
     }
     const actor = adminActor(req)
     await writeAuditLog({
@@ -96,7 +149,7 @@ export const advanceRoutes: FastifyPluginAsync = async (app) => {
       category: 'salary_payment',
       action: 'advance_create',
       entityType: 'advance_payment',
-      entityId: data.id as string,
+      entityId: String(data.id),
       ...actor,
       newValues: { amount: parsed.data.amount, deduct_month: parsed.data.deduct_month, deduct_year: parsed.data.deduct_year },
       metadata: { employee_id: parsed.data.employee_id },
