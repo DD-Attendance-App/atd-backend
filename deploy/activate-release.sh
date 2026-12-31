@@ -13,8 +13,6 @@ PM2_APP_NAME="${PM2_APP_NAME:-attivro-backend}"
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:4000/health/ready}"
 READY_ATTEMPTS="${READY_ATTEMPTS:-30}"
 READY_SLEEP_SEC="${READY_SLEEP_SEC:-2}"
-KEEP_RELEASES="${KEEP_RELEASES:-2}"
-
 usage() {
   echo "Usage: $0 <git-sha> <artifact.tar.gz> <artifact.sha256>" >&2
   exit 2
@@ -22,6 +20,15 @@ usage() {
 
 log() { echo "[activate-release] $*"; }
 die() { echo "[activate-release] ERROR: $*" >&2; exit 1; }
+
+cd_release_root() {
+  cd "$RELEASE_ROOT" 2>/dev/null || cd / 2>/dev/null || true
+}
+
+release_dir_path() {
+  local name="$1"
+  echo "${RELEASES_DIR%/}/$(basename "$name")"
+}
 
 [[ $# -eq 3 ]] || usage
 NEW_SHA="$1"
@@ -57,29 +64,56 @@ if [[ -L "$CURRENT_LINK" ]]; then
 fi
 
 STATE_FILE="$DEPLOY_DIR/.last-successful-sha"
+PRIOR_STATE_FILE="$DEPLOY_DIR/.prior-successful-sha"
 record_success() {
+  local last=""
+  if [[ -f "$STATE_FILE" ]]; then
+    read -r last < "$STATE_FILE" || true
+  fi
+  if [[ -n "$last" && "$last" != "$NEW_SHA" ]]; then
+    printf '%s\n' "$last" > "$PRIOR_STATE_FILE"
+  fi
   printf '%s\n' "$NEW_SHA" > "$STATE_FILE"
 }
 
 prune_releases() {
-  local current=""
-  [[ -L "$CURRENT_LINK" ]] && current="$(basename "$(readlink -f "$CURRENT_LINK")")"
-  mapfile -t dirs < <(ls -1dt "$RELEASES_DIR"/*/ 2>/dev/null || true)
-  declare -A keep=()
-  local count=0
-  for d in "${dirs[@]}"; do
-    keep["$d"]=1
-    count=$((count + 1))
-    [[ $count -ge $KEEP_RELEASES ]] && break
-  done
-  if [[ -n "$current" && -d "$RELEASES_DIR/$current" ]]; then
-    keep["$RELEASES_DIR/$current/"]=1
+  # Never delete while cwd is inside a release tree (pm2_reload cds into the release).
+  cd_release_root
+
+  local current_sha=""
+  [[ -L "$CURRENT_LINK" ]] && current_sha="$(basename "$(readlink -f "$CURRENT_LINK")")"
+
+  local rollback_sha=""
+  if [[ -n "$PREVIOUS_SHA" && "$PREVIOUS_SHA" != "$current_sha" && -d "$(release_dir_path "$PREVIOUS_SHA")" ]]; then
+    rollback_sha="$PREVIOUS_SHA"
+  elif [[ -f "$PRIOR_STATE_FILE" ]]; then
+    read -r rollback_sha < "$PRIOR_STATE_FILE" || rollback_sha=""
+    if [[ "$rollback_sha" == "$current_sha" || ! -d "$(release_dir_path "$rollback_sha")" ]]; then
+      rollback_sha=""
+    fi
   fi
-  for d in "${dirs[@]}"; do
-    [[ ${keep[$d]+yes} ]] && continue
+
+  declare -A keep=()
+  _mark_keep() {
+    local name="$1"
+    [[ -z "$name" ]] && return
+    local path
+    path="$(release_dir_path "$name")"
+    [[ -d "$path" ]] || return
+    keep["$path"]=1
+  }
+  _mark_keep "$current_sha"
+  _mark_keep "$rollback_sha"
+
+  shopt -s nullglob
+  for d in "$RELEASES_DIR"/*; do
+    [[ -d "$d" ]] || continue
+    [[ ${keep["$d"]+yes} ]] && continue
     log "pruning old release $(basename "$d")"
+    cd_release_root
     rm -rf "$d"
   done
+  shopt -u nullglob
 }
 
 wait_ready() {
@@ -106,6 +140,7 @@ pm2_reload() {
   else
     pm2 start ecosystem.config.cjs --only "$PM2_APP_NAME"
   fi
+  cd_release_root
 }
 
 rollback_to() {
@@ -121,6 +156,7 @@ NEW_DIR="$RELEASES_DIR/$NEW_SHA"
 if [[ -d "$NEW_DIR" && -f "$NEW_DIR/dist/index.js" ]]; then
   log "release directory already present for $NEW_SHA — reusing tree"
 else
+  cd_release_root
   rm -rf "$NEW_DIR"
   mkdir -p "$NEW_DIR"
   tar -xzf "$ARTIFACT" -C "$NEW_DIR"
@@ -144,6 +180,7 @@ if ! pm2_reload "$NEW_SHA" "$NEW_DIR"; then
       die "activation failed; rolled back to $PREVIOUS_SHA and verified readiness"
     fi
   fi
+  cd_release_root
   rm -rf "$NEW_DIR"
   [[ -z "$PREVIOUS_SHA" ]] && rm -f "$CURRENT_LINK"
   die "activation failed; no verified rollback target"
@@ -153,12 +190,14 @@ if ! wait_ready "$NEW_SHA"; then
   log "readiness failed for $NEW_SHA"
   if [[ -n "$PREVIOUS_SHA" && "$PREVIOUS_SHA" != "$NEW_SHA" ]]; then
     if rollback_to "$PREVIOUS_SHA"; then
+      cd_release_root
       rm -rf "$NEW_DIR"
       prune_releases
       pm2 save
       die "readiness failed; rolled back to $PREVIOUS_SHA"
     fi
   fi
+  cd_release_root
   rm -rf "$NEW_DIR"
   [[ -z "$PREVIOUS_SHA" ]] && rm -f "$CURRENT_LINK"
   if pm2 describe "$PM2_APP_NAME" >/dev/null 2>&1; then

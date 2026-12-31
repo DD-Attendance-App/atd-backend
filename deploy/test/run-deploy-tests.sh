@@ -110,8 +110,34 @@ for s in "$SHA_OK" "$SHA_D" "$SHA_E"; do
   bash "$ACTIVATE" "$s" "$WORK/artifact-$s.tar.gz" "$WORK/artifact-$s.tar.gz.sha256"
 done
 count="$(find "$ATTIVRO_ROOT/releases" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
-[[ "$count" -le 2 ]] || { echo "FAIL retention expected <=2 got $count"; exit 1; }
-pass "release retention"
+[[ "$count" -eq 2 ]] || { echo "FAIL retention expected exactly 2 got $count"; exit 1; }
+[[ -d "$ATTIVRO_ROOT/releases/$SHA_E" ]] || { echo "FAIL active release missing"; exit 1; }
+[[ -d "$ATTIVRO_ROOT/releases/$SHA_D" ]] || { echo "FAIL rollback release missing"; exit 1; }
+[[ ! -d "$ATTIVRO_ROOT/releases/$SHA_OK" ]] || { echo "FAIL oldest release should be pruned"; exit 1; }
+[[ "$(readlink -f "$ATTIVRO_ROOT/current")" == "$ATTIVRO_ROOT/releases/$SHA_E" ]] || { echo "FAIL current symlink"; exit 1; }
+pass "release retention current and previous"
+
+# Identical timestamps: prune must not rely on ls sort order
+find "$ATTIVRO_ROOT/releases" -mindepth 1 -maxdepth 1 -type d -exec touch -m -t 202001010000 {} +
+export MOCK_READY_SHA="$SHA_E"
+make_artifact "$SHA_E"
+bash "$ACTIVATE" "$SHA_E" "$WORK/artifact-$SHA_E.tar.gz" "$WORK/artifact-$SHA_E.tar.gz.sha256"
+count="$(find "$ATTIVRO_ROOT/releases" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
+[[ "$count" -eq 2 ]] || { echo "FAIL retention with identical mtime expected 2 got $count"; exit 1; }
+pass "release retention identical timestamps"
+
+# Regression: prune while cwd is inside active release (pm2_reload pattern)
+(
+  cd "$ATTIVRO_ROOT/releases/$SHA_E"
+  export MOCK_READY_SHA="$SHA_E"
+  bash "$ACTIVATE" "$SHA_E" "$WORK/artifact-$SHA_E.tar.gz" "$WORK/artifact-$SHA_E.tar.gz.sha256" 2> "$WORK/getcwd-err.txt"
+) || { echo "FAIL redeploy from inside release dir"; exit 1; }
+if grep -qi 'getcwd' "$WORK/getcwd-err.txt" 2>/dev/null; then
+  echo "FAIL getcwd error while pruning from release cwd"
+  cat "$WORK/getcwd-err.txt"
+  exit 1
+fi
+pass "prune safe cwd when activating from release directory"
 
 if command -v flock >/dev/null 2>&1; then
   SHA_LOCK="ffffffffffffffffffffffffffffffffffffffff"
