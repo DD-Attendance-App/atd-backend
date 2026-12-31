@@ -2,6 +2,7 @@ import Fastify from 'fastify'
 import cors from '@fastify/cors'
 import rateLimit from '@fastify/rate-limit'
 import { env } from './config.js'
+import { resolveTrustProxy } from './lib/trusted-proxy.js'
 import { authPlugin } from './plugins/auth.js'
 import { healthRoutes } from './routes/health.js'
 import { authRoutes } from './routes/auth.js'
@@ -29,6 +30,7 @@ import { profileAvatarRoutes } from './routes/profile-avatars.js'
 export async function buildApp() {
   const app = Fastify({
     logger: env.NODE_ENV !== 'test',
+    trustProxy: resolveTrustProxy(env.TRUST_PROXY_LOOPBACK),
   })
 
   await app.register(cors, {

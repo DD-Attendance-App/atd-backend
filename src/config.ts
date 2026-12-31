@@ -66,6 +66,14 @@ const envSchema = z.object({
     .transform(v => /^(1|true|yes)$/i.test(v.trim())),
   /** Git commit SHA for the active release (injected at deploy; not a secret). */
   DEPLOY_REVISION: z.string().optional(),
+  /**
+   * Trust X-Forwarded-For only from loopback (same-host Nginx on Oracle).
+   * Leave false on Render and direct client access — preserves current rate-limit identity.
+   */
+  TRUST_PROXY_LOOPBACK: z
+    .string()
+    .default('false')
+    .transform(v => /^(1|true|yes)$/i.test(v.trim())),
 })
 
 const parsed = envSchema.safeParse(process.env)
