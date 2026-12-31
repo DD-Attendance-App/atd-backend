@@ -13,9 +13,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
-          cache: npm
-      - run: npm ci
+          node-version: '24.16.0'
+      - name: Pin npm
+        run: npm i -g npm@11.13.0
+      - name: Install dependencies
+        run: npm ci
       - run: npm run lint
       - run: npm test
+      - run: npm run test:deploy
       - run: npm run build

@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+STATE="${PM2_FAKE_STATE:?PM2_FAKE_STATE required}"
+APP="${PM2_APP_NAME:-attivro-backend}"
+CMD="${1:-}"
+shift || true
+
+log_state() {
+  printf '%s\n' "$*" >> "$STATE"
+}
+
+case "$CMD" in
+  describe)
+    if grep -q "^running:${APP}$" "$STATE" 2>/dev/null; then exit 0; fi
+    exit 1
+    ;;
+  start|reload)
+    log_state "reload:${APP}:${DEPLOY_REVISION:-}"
+    grep -q "^running:${APP}$" "$STATE" 2>/dev/null || log_state "running:${APP}"
+    exit 0
+    ;;
+  delete)
+    sed -i "/running:${APP}/d" "$STATE" 2>/dev/null || true
+    log_state "deleted:${APP}"
+    exit 0
+    ;;
+  save)
+    log_state "save"
+    exit 0
+    ;;
+  *)
+    log_state "unknown:$CMD"
+    exit 0
+    ;;
+esac

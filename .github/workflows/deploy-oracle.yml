@@ -1,0 +1,112 @@
+name: Deploy Oracle
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: attivro-oracle-production
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    if: vars.ORACLE_DEPLOY_ENABLED == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+
+      - name: Pin npm
+        run: npm i -g npm@11.13.0
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Test
+        run: npm test
+
+      - name: Deploy script tests
+        run: npm run test:deploy
+
+      - name: Build
+        run: npm run build
+
+      - name: Install production dependencies (linux x64)
+        run: npm ci --omit=dev --no-audit --no-fund
+
+      - name: Package release artifact
+        run: |
+          printf '%s\n' "${GITHUB_SHA}" > REVISION
+          tar -czf "attivro-backend-${GITHUB_SHA}.tar.gz" \
+            dist \
+            package.json \
+            package-lock.json \
+            node_modules \
+            ecosystem.config.cjs \
+            REVISION
+          sha256sum "attivro-backend-${GITHUB_SHA}.tar.gz" | tee "attivro-backend-${GITHUB_SHA}.tar.gz.sha256"
+
+      - name: Configure SSH
+        env:
+          ORACLE_SSH_HOST_KEY: ${{ secrets.ORACLE_SSH_HOST_KEY }}
+        run: |
+          if [[ -z "$ORACLE_SSH_HOST_KEY" ]]; then
+            echo "ORACLE_SSH_HOST_KEY secret is required (independently verified host-key pinning)." >&2
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.ORACLE_SSH_KEY }}" > ~/.ssh/oracle_deploy_key
+          chmod 600 ~/.ssh/oracle_deploy_key
+          printf '%s\n' "$ORACLE_SSH_HOST_KEY" >> ~/.ssh/known_hosts
+
+      - name: Sync activate-release script
+        run: |
+          scp -i ~/.ssh/oracle_deploy_key \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=~/.ssh/known_hosts \
+            deploy/activate-release.sh \
+            "${{ secrets.ORACLE_USER }}@${{ secrets.ORACLE_HOST }}:/srv/attivro/deploy/activate-release.sh"
+          ssh -i ~/.ssh/oracle_deploy_key \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=~/.ssh/known_hosts \
+            "${{ secrets.ORACLE_USER }}@${{ secrets.ORACLE_HOST }}" \
+            "chmod 755 /srv/attivro/deploy/activate-release.sh"
+
+      - name: Upload artifact
+        run: |
+          scp -i ~/.ssh/oracle_deploy_key \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=~/.ssh/known_hosts \
+            -o ConnectTimeout=30 \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=10 \
+            "attivro-backend-${GITHUB_SHA}.tar.gz" \
+            "attivro-backend-${GITHUB_SHA}.tar.gz.sha256" \
+            "${{ secrets.ORACLE_USER }}@${{ secrets.ORACLE_HOST }}:/tmp/"
+
+      - name: Activate release on Oracle
+        run: |
+          ssh -i ~/.ssh/oracle_deploy_key \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=~/.ssh/known_hosts \
+            -o ConnectTimeout=30 \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=10 \
+            "${{ secrets.ORACLE_USER }}@${{ secrets.ORACLE_HOST }}" \
+            "bash /srv/attivro/deploy/activate-release.sh '${GITHUB_SHA}' '/tmp/attivro-backend-${GITHUB_SHA}.tar.gz' '/tmp/attivro-backend-${GITHUB_SHA}.tar.gz.sha256'"
+
+      - name: Remove remote artifact temp files
+        if: always()
+        run: |
+          ssh -i ~/.ssh/oracle_deploy_key \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=~/.ssh/known_hosts \
+            "${{ secrets.ORACLE_USER }}@${{ secrets.ORACLE_HOST }}" \
+            "rm -f '/tmp/attivro-backend-${GITHUB_SHA}.tar.gz' '/tmp/attivro-backend-${GITHUB_SHA}.tar.gz.sha256'" || true

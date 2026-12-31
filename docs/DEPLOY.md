@@ -3,7 +3,7 @@
 | Layer | Host | Notes |
 |-------|------|-------|
 | Frontend | Vercel | Root Directory = `atd-frontend` (or separate frontend repo) |
-| Backend | Oracle Always Free (or any Node VM) | Fastify + PM2 + Nginx |
+| Backend | Oracle Always Free (or any Node VM) | Fastify + PM2 + Nginx — see `docs/oracle/SETUP.md` |
 | Database | Supabase | Schema + migrations below |
 
 ## 1. Supabase

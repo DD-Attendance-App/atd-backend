@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Supports: curl -sf ... 'http://127.0.0.1:4000/health/ready?revision=SHA'
+URL=""
+for arg in "$@"; do
+  case "$arg" in
+    http://*) URL="$arg" ;;
+  esac
+done
+
+if [[ "$URL" == *"revision="* ]]; then
+  req="${URL#*revision=}"
+  req="${req%%&*}"
+  if [[ -n "${MOCK_READY_FAIL_FOR:-}" && "$req" == "$MOCK_READY_FAIL_FOR" ]]; then
+    exit 22
+  fi
+  if [[ -n "${MOCK_READY_SHA:-}" && "$req" != "$MOCK_READY_SHA" ]]; then
+    exit 22
+  fi
+fi
+exit 0

@@ -13,7 +13,12 @@
     "test:phase1": "node tests/integration/phase1/run-v10-v11-validation.mjs",
     "test:phase2": "node tests/integration/phase2/run-v12-validation.mjs",
     "test:phase3": "node tests/integration/phase3/run-v13-validation.mjs",
-    "lint": "tsc -p tsconfig.json --noEmit"
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "test:deploy": "node deploy/test/run-deploy-tests.mjs"
+  },
+  "engines": {
+    "node": ">=24.16.0",
+    "npm": ">=11.13.0"
   },
   "dependencies": {
     "@fastify/cors": "^11.0.1",

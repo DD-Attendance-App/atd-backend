@@ -64,6 +64,8 @@ const envSchema = z.object({
     .string()
     .default('true')
     .transform(v => /^(1|true|yes)$/i.test(v.trim())),
+  /** Git commit SHA for the active release (injected at deploy; not a secret). */
+  DEPLOY_REVISION: z.string().optional(),
 })
 
 const parsed = envSchema.safeParse(process.env)
