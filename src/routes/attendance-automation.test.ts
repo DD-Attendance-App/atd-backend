@@ -238,6 +238,7 @@ describe('Automation write contract', () => {
     failure = 'monthly_salary'
     data.company_holidays = [row]
     const result = await autoMarkCalendarDay({ companyId: 'company', warehouseId: site, date: '2027-01-01', forceStatus: 'HD' })
+    expect(result.outcome).toBe('failed')
     expect(result.error).toMatch(/finalized payroll/)
     expect(db.rpc).not.toHaveBeenCalled()
   })

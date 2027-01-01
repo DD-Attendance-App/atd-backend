@@ -80,12 +80,12 @@ export async function provisionCompanyAttendanceDefaults(
   if (countErr) return { ok: false, via: 'fallback', error: countErr.message }
 
   let insertedTypes = 0
+  const rows = CANONICAL_ATTENDANCE_TYPES.map(t => ({
+    company_id: companyId,
+    ...t,
+    is_active: true,
+  }))
   if ((count ?? 0) === 0) {
-    const rows = CANONICAL_ATTENDANCE_TYPES.map(t => ({
-      company_id: companyId,
-      ...t,
-      is_active: true,
-    }))
     const { error: insErr, data: inserted } = await db
       .from('attendance_settings')
       .insert(rows)
@@ -94,6 +94,18 @@ export async function provisionCompanyAttendanceDefaults(
       return { ok: false, via: 'fallback', error: insErr.message }
     }
     insertedTypes = inserted?.length ?? rows.length
+  } else {
+    // Legacy companies may have partial types (e.g. Present only) — add missing HD/WO without overwriting.
+    for (const row of rows) {
+      const { error: upsertErr } = await db.from('attendance_settings').upsert(
+        row as Record<string, unknown>,
+        { onConflict: 'company_id,code', ignoreDuplicates: true },
+      )
+      if (!upsertErr) insertedTypes += 1
+      else if (!/duplicate|unique/i.test(upsertErr.message)) {
+        return { ok: false, via: 'fallback', error: upsertErr.message }
+      }
+    }
   }
 
   await db

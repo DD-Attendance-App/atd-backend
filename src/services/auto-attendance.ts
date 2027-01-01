@@ -6,16 +6,29 @@ import {
   readAttendancePolicy,
 } from './attendance-calendar.js'
 
+export type AutoMarkOutcome = 'skipped_policy' | 'noop' | 'marked' | 'failed'
+
+export type AutoMarkFailureCode =
+  | 'AUTO_MARK_MISSING_CODE'
+  | 'AUTO_MARK_INVALID_CALC_TYPE'
+  | 'AUTO_MARK_READ_FAILED'
+  | 'AUTO_MARK_RPC'
+  | 'AUTO_MARK_VERIFY'
+
 export type AutoMarkResult = {
   date: string
   warehouse_id: string | null
+  /** Resolved attendance code when a write was attempted; calendar intent when noop. */
   status: string | null
+  calendar_intent: 'WO' | 'HD' | null
+  outcome: AutoMarkOutcome
   eligible: number
   marked: number
   skipped_existing: number
   skipped_protected: number
   skipped_policy: number
   error?: string
+  failure_code?: AutoMarkFailureCode
 }
 
 async function eligibleBlankEmployees(
@@ -93,32 +106,33 @@ export async function autoMarkCalendarDay(input: {
   const { companyId, warehouseId, date } = input
   const policy = await readAttendancePolicy(companyId)
   if (!policy) throw new Error('Attendance policy unavailable')
-  const day = await classifyDay(companyId, warehouseId, date, policy)
-
-  let status: 'WO' | 'HD' | null = null
-  if (day.kind === 'holiday' && policy.auto_mark_holidays) status = 'HD'
-  else if (day.kind === 'weekly_off' && policy.auto_mark_weekly_offs) status = 'WO'
-  if (input.forceStatus && input.forceStatus !== status) throw new Error('Calendar and requested attendance do not match.')
-
-  if (!status) {
+  let day
+  try {
+    day = await classifyDay(companyId, warehouseId, date, policy)
+  } catch (e) {
     return {
-      date, warehouse_id: warehouseId, status: null,
-      eligible: 0, marked: 0, skipped_existing: 0, skipped_protected: 0, skipped_policy: 1,
+      date, warehouse_id: warehouseId, status: null, calendar_intent: null,
+      outcome: 'failed',
+      eligible: 0, marked: 0, skipped_existing: 0, skipped_protected: 0, skipped_policy: 0,
+      error: e instanceof Error ? e.message : 'Calendar unavailable',
+      failure_code: 'AUTO_MARK_READ_FAILED',
     }
   }
 
-  const resolved = await resolveAutoMarkStatusCode(
-    companyId,
-    status === 'HD' ? 'holiday' : 'weekly_off',
-  )
-  if ('error' in resolved) {
+  let calendarIntent: 'WO' | 'HD' | null = null
+  if (day.kind === 'holiday' && policy.auto_mark_holidays) calendarIntent = 'HD'
+  else if (day.kind === 'weekly_off' && policy.auto_mark_weekly_offs) calendarIntent = 'WO'
+  if (input.forceStatus && input.forceStatus !== calendarIntent) {
+    throw new Error('Calendar and requested attendance do not match.')
+  }
+
+  if (!calendarIntent) {
     return {
-      date, warehouse_id: warehouseId, status,
+      date, warehouse_id: warehouseId, status: null, calendar_intent: null,
+      outcome: 'skipped_policy',
       eligible: 0, marked: 0, skipped_existing: 0, skipped_protected: 0, skipped_policy: 1,
-      error: resolved.error,
     }
   }
-  status = resolved.code
 
   try {
     const { blanks, skippedExisting, skippedProtected } = await eligibleBlankEmployees(
@@ -126,11 +140,31 @@ export async function autoMarkCalendarDay(input: {
     )
     if (blanks.length === 0) {
       return {
-        date, warehouse_id: warehouseId, status,
-        eligible: 0, marked: 0, skipped_existing: skippedExisting, skipped_protected: skippedProtected,
+        date, warehouse_id: warehouseId, status: calendarIntent, calendar_intent: calendarIntent,
+        outcome: 'noop',
+        eligible: 0, marked: 0,
+        skipped_existing: skippedExisting, skipped_protected: skippedProtected,
         skipped_policy: 0,
       }
     }
+
+    const resolved = await resolveAutoMarkStatusCode(
+      companyId,
+      calendarIntent === 'HD' ? 'holiday' : 'weekly_off',
+    )
+    if ('error' in resolved) {
+      const invalidCalc = /calc_type/.test(resolved.error)
+      return {
+        date, warehouse_id: warehouseId, status: calendarIntent, calendar_intent: calendarIntent,
+        outcome: 'failed',
+        eligible: blanks.length, marked: 0,
+        skipped_existing: skippedExisting, skipped_protected: skippedProtected,
+        skipped_policy: 0,
+        error: resolved.error,
+        failure_code: invalidCalc ? 'AUTO_MARK_INVALID_CALC_TYPE' : 'AUTO_MARK_MISSING_CODE',
+      }
+    }
+    const status = resolved.code
 
     const changes = blanks.map(b => ({
       op: 'set' as const,
@@ -150,27 +184,42 @@ export async function autoMarkCalendarDay(input: {
 
     if (error) {
       return {
-        date, warehouse_id: warehouseId, status,
+        date, warehouse_id: warehouseId, status, calendar_intent: calendarIntent,
+        outcome: 'failed',
         eligible: blanks.length, marked: 0,
         skipped_existing: skippedExisting, skipped_protected: skippedProtected, skipped_policy: 0,
         error: error.message,
+        failure_code: 'AUTO_MARK_RPC',
       }
     }
 
     const expected = new Set(blanks.map(b => b.employee_id))
-    const marked = Array.isArray(data) ? data.filter(row =>
+    const markedCount = Array.isArray(data) ? data.filter(row =>
       row.status === status && !!row.revision && expected.delete(row.employee_id)).length : 0
-    if (marked !== blanks.length) throw new Error('Could not verify all automatic marks.')
+    if (markedCount !== blanks.length) {
+      return {
+        date, warehouse_id: warehouseId, status, calendar_intent: calendarIntent,
+        outcome: 'failed',
+        eligible: blanks.length, marked: markedCount,
+        skipped_existing: skippedExisting, skipped_protected: skippedProtected, skipped_policy: 0,
+        error: 'Could not verify all automatic marks.',
+        failure_code: 'AUTO_MARK_VERIFY',
+      }
+    }
     return {
-      date, warehouse_id: warehouseId, status,
-      eligible: blanks.length, marked,
+      date, warehouse_id: warehouseId, status, calendar_intent: calendarIntent,
+      outcome: 'marked',
+      eligible: blanks.length, marked: markedCount,
       skipped_existing: skippedExisting, skipped_protected: skippedProtected, skipped_policy: 0,
     }
   } catch (e) {
+    const msg = e instanceof Error ? e.message : 'Auto-mark failed'
     return {
-      date, warehouse_id: warehouseId, status,
+      date, warehouse_id: warehouseId, status: calendarIntent, calendar_intent: calendarIntent,
+      outcome: 'failed',
       eligible: 0, marked: 0, skipped_existing: 0, skipped_protected: 0, skipped_policy: 0,
-      error: e instanceof Error ? e.message : 'Auto-mark failed',
+      error: msg,
+      failure_code: 'AUTO_MARK_READ_FAILED',
     }
   }
 }

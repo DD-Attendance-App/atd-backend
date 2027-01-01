@@ -16,6 +16,7 @@ const today = '2026-12-29'
 const policy = {
   self_attendance_enabled: true, self_attendance_require_approval: true, check_in_enabled: false,
   timezone: 'Asia/Kolkata', attendance_reminder_hour: 18, missing_lookback_days: 1, auto_mark_lookback_days: 1,
+  auto_mark_weekly_offs: false, auto_mark_holidays: false,
 }
 const employee = { id: 'emp', warehouse_id: 'site', is_active: true, joining_date: '2025-01-01' }
 type Row = Record<string, unknown>
@@ -40,6 +41,15 @@ beforeEach(() => {
     notification_deliveries: [],
   }
   db.from.mockImplementation((table: string) => {
+    if (table === 'automation_job_runs') {
+      return {
+        select: () => ({
+          eq: () => ({
+            maybeSingle: () => Promise.resolve({ data: null, error: null }),
+          }),
+        }),
+      }
+    }
     let selected = rows[table]
     const query = {
       select: () => query, eq: () => query, in: () => query, match: () => query,
@@ -174,9 +184,10 @@ describe('Employee and automation flow with isolated data', () => {
   })
 
   it('reports a calendar failure rather than completing a successful job', async () => {
+    rows.companies[0].auto_mark_weekly_offs = true
     failure = 'company_holidays'
     const info = await runSchedulerTick(new Date('2026-12-29T03:00:00Z'))
-    expect(info.errors).toHaveLength(1)
+    expect(info.errors.some(e => e.includes('AUTO_MARK'))).toBe(true)
     expect(db.rpc).toHaveBeenCalledWith('complete_automation_job', expect.objectContaining({ p_status: 'failed' }))
   })
 })

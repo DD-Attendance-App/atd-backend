@@ -47,6 +47,7 @@ const NUMBERED = [
   'v24-employee-change-revoke.sql',
   'v25-expense-operation-idempotency.sql',
   'v26-advance-operation-idempotency.sql',
+  'v27-automation-job-retry-backoff.sql',
   'v7b-pre-override-fk-bridge.sql',
 ]
 
@@ -102,7 +103,7 @@ async function main() {
 
   const present = fs.readdirSync(migrationsDir).filter(name => /^v\d/.test(name) && name.endsWith('.sql')).sort()
   assert.deepEqual(present, [...NUMBERED].sort())
-  pass('Numbered migration inventory matches v4 through v26 plus the v7b, v8b, and v18b bridges')
+  pass('Numbered migration inventory matches v4 through v27 plus the v7b, v8b, and v18b bridges')
 
   await withCluster(async (cluster) => {
     const db = await openDb(cluster, 'chain_')
