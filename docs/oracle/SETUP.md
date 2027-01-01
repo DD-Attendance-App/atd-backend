@@ -10,10 +10,18 @@ The VM (`attivro-backend`, Ubuntu 26.04) is already bootstrapped: directory layo
 | `/srv/attivro/current` | Symlink → active release |
 | `/srv/attivro/config/production.env` | Secrets + production env (never in git/artifacts) |
 | `/srv/attivro/deploy/activate-release.sh` | Synced each deploy from GitHub Actions |
+| `/srv/attivro/deploy/pm2-lifecycle.sh` | PM2 delete+start + metadata verification |
+| `/srv/attivro/deploy/parse-pm2-jlist.mjs` | Parses `pm2 jlist` during deploy verification |
+| `/srv/attivro/deploy/verify-pm2-dump-secrets.mjs` | Blocks `pm2 save` if secrets appear in dump |
+| `/srv/attivro/deploy/sync-pm2-current.sh` | Re-bind PM2 to `current` after env-only changes |
+
+Node interpreter on VM: **`/opt/node-v24.16.0-linux-x64/bin/node`** (`ATTIVRO_NODE_BIN` in CI activate step).
 
 PM2 app name: **`attivro-backend`**. Process listens on **`127.0.0.1:4000`**; Nginx serves `attivro-api.fexo.in` (`deploy/nginx/attivro-api.fexo.in.conf`).
 
 Secrets are loaded with **Node ` --env-file=/srv/attivro/config/production.env`** (see `ecosystem.config.cjs`). They are not inlined in the PM2 ecosystem file.
+
+Each deploy runs **PM2 delete + start** from the new release directory (not `pm2 reload` alone), verifies cwd/script/revision, then prunes old trees. `REVISION` in the release tree backs `DEPLOY_REVISION` after reboot. See `PRODUCTION_ENV.md` for env-only restarts.
 
 ## Oracle scheduler (initial)
 

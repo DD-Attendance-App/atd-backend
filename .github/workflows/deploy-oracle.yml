@@ -66,18 +66,20 @@ jobs:
           chmod 600 ~/.ssh/oracle_deploy_key
           printf '%s\n' "$ORACLE_SSH_HOST_KEY" >> ~/.ssh/known_hosts
 
-      - name: Sync activate-release script
+      - name: Sync deploy scripts
         run: |
-          scp -i ~/.ssh/oracle_deploy_key \
-            -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile=~/.ssh/known_hosts \
-            deploy/activate-release.sh \
-            "${{ secrets.ORACLE_USER }}@${{ secrets.ORACLE_HOST }}:/srv/attivro/deploy/activate-release.sh"
+          for f in activate-release.sh pm2-lifecycle.sh sync-pm2-current.sh parse-pm2-jlist.mjs verify-pm2-dump-secrets.mjs; do
+            scp -i ~/.ssh/oracle_deploy_key \
+              -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile=~/.ssh/known_hosts \
+              "deploy/$f" \
+              "${{ secrets.ORACLE_USER }}@${{ secrets.ORACLE_HOST }}:/srv/attivro/deploy/$f"
+          done
           ssh -i ~/.ssh/oracle_deploy_key \
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile=~/.ssh/known_hosts \
             "${{ secrets.ORACLE_USER }}@${{ secrets.ORACLE_HOST }}" \
-            "chmod 755 /srv/attivro/deploy/activate-release.sh"
+            "chmod 755 /srv/attivro/deploy/activate-release.sh /srv/attivro/deploy/pm2-lifecycle.sh /srv/attivro/deploy/sync-pm2-current.sh /srv/attivro/deploy/parse-pm2-jlist.mjs /srv/attivro/deploy/verify-pm2-dump-secrets.mjs"
 
       - name: Upload artifact
         run: |
@@ -100,7 +102,7 @@ jobs:
             -o ServerAliveInterval=30 \
             -o ServerAliveCountMax=10 \
             "${{ secrets.ORACLE_USER }}@${{ secrets.ORACLE_HOST }}" \
-            "bash /srv/attivro/deploy/activate-release.sh '${GITHUB_SHA}' '/tmp/attivro-backend-${GITHUB_SHA}.tar.gz' '/tmp/attivro-backend-${GITHUB_SHA}.tar.gz.sha256'"
+            "ATTIVRO_NODE_BIN=/opt/node-v24.16.0-linux-x64/bin/node bash /srv/attivro/deploy/activate-release.sh '${GITHUB_SHA}' '/tmp/attivro-backend-${GITHUB_SHA}.tar.gz' '/tmp/attivro-backend-${GITHUB_SHA}.tar.gz.sha256'"
 
       - name: Remove remote artifact temp files
         if: always()

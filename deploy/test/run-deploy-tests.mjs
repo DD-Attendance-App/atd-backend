@@ -15,6 +15,10 @@ if (platform() !== 'linux') {
 
 for (const rel of [
   'deploy/activate-release.sh',
+  'deploy/pm2-lifecycle.sh',
+  'deploy/sync-pm2-current.sh',
+  'deploy/parse-pm2-jlist.mjs',
+  'deploy/verify-pm2-dump-secrets.mjs',
   'deploy/test/run-deploy-tests.sh',
   'deploy/test/fake-bin/pm2',
   'deploy/test/fake-bin/curl',

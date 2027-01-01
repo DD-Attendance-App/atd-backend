@@ -2,6 +2,7 @@
 set -euo pipefail
 STATE="${PM2_FAKE_STATE:?PM2_FAKE_STATE required}"
 APP="${PM2_APP_NAME:-attivro-backend}"
+META="${STATE}.meta"
 CMD="${1:-}"
 shift || true
 
@@ -9,23 +10,85 @@ log_state() {
   printf '%s\n' "$*" >> "$STATE"
 }
 
+read_meta() {
+  if [[ -f "$META" ]]; then cat "$META"; else echo ""; fi
+}
+
+write_meta() {
+  printf 'cwd=%s\nexec=%s\nrev=%s\ninterp=%s\n' "$1" "$2" "$3" "${4:-/usr/bin/node}" > "$META"
+}
+
+meta_get() {
+  local key="$1"
+  read_meta | sed -n "s/^${key}=//p" | head -n1
+}
+
+pm2_start_fake() {
+  local cwd="${PM2_FAKE_CWD:-$PWD}"
+  local rev="${DEPLOY_REVISION:-}"
+  local exec_path="${cwd%/}/dist/index.js"
+  local interp="${ATTIVRO_NODE_BIN:-/usr/bin/node}"
+  log_state "start:${APP}:${rev}"
+  log_state "cwd:${cwd}"
+  log_state "exec:${exec_path}"
+  write_meta "$cwd" "$exec_path" "$rev" "$interp"
+  grep -q "^running:${APP}$" "$STATE" 2>/dev/null || log_state "running:${APP}"
+}
+
 case "$CMD" in
   describe)
     if grep -q "^running:${APP}$" "$STATE" 2>/dev/null; then exit 0; fi
     exit 1
     ;;
-  start|reload)
-    log_state "reload:${APP}:${DEPLOY_REVISION:-}"
-    grep -q "^running:${APP}$" "$STATE" 2>/dev/null || log_state "running:${APP}"
+  start)
+    pm2_start_fake
+    exit 0
+    ;;
+  reload)
+    log_state "warn:reload-ignored-use-delete-start"
+    pm2_start_fake
     exit 0
     ;;
   delete)
     sed -i "/running:${APP}/d" "$STATE" 2>/dev/null || true
+    rm -f "$META"
     log_state "deleted:${APP}"
+    exit 0
+    ;;
+  jlist)
+    if ! grep -q "^running:${APP}$" "$STATE" 2>/dev/null; then
+      echo '[]'
+      exit 0
+    fi
+    PM2_APP_NAME="$APP" \
+    PM2_FAKE_CWD="$(meta_get cwd)" \
+    PM2_FAKE_EXEC="$(meta_get exec)" \
+    PM2_FAKE_REV="$(meta_get rev)" \
+    PM2_FAKE_INTERP="$(meta_get interp)" \
+      node -e "
+const name = process.env.PM2_APP_NAME;
+const app = {
+  name,
+  pm2_env: {
+    pm_cwd: process.env.PM2_FAKE_CWD || '',
+    pm_exec_path: process.env.PM2_FAKE_EXEC || '',
+    exec_interpreter: process.env.PM2_FAKE_INTERP || '/usr/bin/node',
+    env: { DEPLOY_REVISION: process.env.PM2_FAKE_REV || '' },
+  },
+};
+process.stdout.write(JSON.stringify([app]));
+"
     exit 0
     ;;
   save)
     log_state "save"
+    exit 0
+    ;;
+  restart)
+    cwd="$(meta_get cwd)"
+    [[ -n "$cwd" ]] || { log_state "restart-fail:no-meta"; exit 1; }
+    [[ -f "${cwd}/dist/index.js" ]] || { log_state "restart-fail:missing-script"; exit 22; }
+    log_state "restart:${APP}"
     exit 0
     ;;
   *)

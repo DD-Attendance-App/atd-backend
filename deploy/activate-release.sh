@@ -10,6 +10,9 @@ DEPLOY_DIR="$RELEASE_ROOT/deploy"
 LOCK_FILE="$DEPLOY_DIR/deploy.lock"
 SHARED_DIR="$RELEASE_ROOT/shared"
 PM2_APP_NAME="${PM2_APP_NAME:-attivro-backend}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=pm2-lifecycle.sh
+source "$SCRIPT_DIR/pm2-lifecycle.sh"
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:4000/health/ready}"
 READY_ATTEMPTS="${READY_ATTEMPTS:-30}"
 READY_SLEEP_SEC="${READY_SLEEP_SEC:-2}"
@@ -59,8 +62,8 @@ ACTUAL_HASH="$(sha256sum "$ARTIFACT" | awk '{print $1}')"
 [[ "$EXPECTED_HASH" == "$ACTUAL_HASH" ]] || die "SHA-256 mismatch (expected $EXPECTED_HASH, got $ACTUAL_HASH)"
 
 PREVIOUS_SHA=""
-if [[ -L "$CURRENT_LINK" ]]; then
-  PREVIOUS_SHA="$(basename "$(readlink -f "$CURRENT_LINK")")"
+if [[ -e "$CURRENT_LINK" ]]; then
+  PREVIOUS_SHA="$(basename "$(cd "$CURRENT_LINK" && pwd -P)")"
 fi
 
 STATE_FILE="$DEPLOY_DIR/.last-successful-sha"
@@ -77,11 +80,24 @@ record_success() {
 }
 
 prune_releases() {
-  # Never delete while cwd is inside a release tree (pm2_reload cds into the release).
+  # Never delete while cwd is inside a release tree (pm2_apply_release cds into the release).
   cd_release_root
 
   local current_sha=""
-  [[ -L "$CURRENT_LINK" ]] && current_sha="$(basename "$(readlink -f "$CURRENT_LINK")")"
+  local current_dir=""
+  if [[ -e "$CURRENT_LINK" ]]; then
+    current_dir="$(cd "$CURRENT_LINK" && pwd -P)"
+    current_sha="$(basename "$current_dir")"
+  fi
+  if [[ -z "$current_sha" ]]; then
+    log "skip prune — current release symlink not resolved"
+    return 0
+  fi
+  if [[ -n "$current_dir" && -d "$current_dir" ]]; then
+    if pm2 describe "$PM2_APP_NAME" >/dev/null 2>&1; then
+      verify_pm2_matches_release "$current_dir" "$current_sha" || die "PM2 metadata stale — refusing to prune releases"
+    fi
+  fi
 
   local rollback_sha=""
   if [[ -n "$PREVIOUS_SHA" && "$PREVIOUS_SHA" != "$current_sha" && -d "$(release_dir_path "$PREVIOUS_SHA")" ]]; then
@@ -130,26 +146,28 @@ wait_ready() {
   return 1
 }
 
-pm2_reload() {
-  local sha="$1"
-  local rel_dir="$2"
-  export DEPLOY_REVISION="$sha"
-  cd "$rel_dir"
-  if pm2 describe "$PM2_APP_NAME" >/dev/null 2>&1; then
-    pm2 reload ecosystem.config.cjs --only "$PM2_APP_NAME"
-  else
-    pm2 start ecosystem.config.cjs --only "$PM2_APP_NAME"
-  fi
-  cd_release_root
-}
-
 rollback_to() {
   local sha="$1"
-  [[ -n "$sha" && -d "$RELEASES_DIR/$sha" ]] || return 1
+  local rel="$RELEASES_DIR/$sha"
+  [[ -n "$sha" && -d "$rel" ]] || return 1
   log "rolling back to $sha"
-  ln -sfn "$RELEASES_DIR/$sha" "$CURRENT_LINK"
-  pm2_reload "$sha" "$RELEASES_DIR/$sha"
-  wait_ready "$sha"
+  if [[ -e "$CURRENT_LINK" && ! -L "$CURRENT_LINK" ]]; then
+    log "rollback aborted — $CURRENT_LINK is not a symlink"
+    return 1
+  fi
+  ln -sfn "$rel" "$CURRENT_LINK"
+  local current_resolved new_resolved
+  current_resolved="$(cd "$CURRENT_LINK" && pwd -P)"
+  new_resolved="$(cd "$rel" && pwd -P)"
+  [[ "$current_resolved" == "$new_resolved" ]] || {
+    log "rollback symlink failed (expected $new_resolved, got $current_resolved)"
+    return 1
+  }
+  pm2_apply_release "$sha" "$rel" || return 1
+  wait_ready "$sha" || return 1
+  verify_pm2_matches_release "$rel" "$sha" || return 1
+  pm2 save || return 1
+  verify_pm2_dump_no_secrets || return 1
 }
 
 NEW_DIR="$RELEASES_DIR/$NEW_SHA"
@@ -170,10 +188,16 @@ if [[ "$PREVIOUS_SHA" == "$NEW_SHA" ]]; then
   log "re-deploying same SHA ($NEW_SHA)"
 fi
 
+if [[ -e "$CURRENT_LINK" && ! -L "$CURRENT_LINK" ]]; then
+  die "$CURRENT_LINK exists and is not a symlink — fix manually (rm -rf only if safe)"
+fi
 ln -sfn "$NEW_DIR" "$CURRENT_LINK"
+current_resolved="$(cd "$CURRENT_LINK" && pwd -P)"
+new_resolved="$(cd "$NEW_DIR" && pwd -P)"
+[[ "$current_resolved" == "$new_resolved" ]] || die "failed to update $CURRENT_LINK (expected $new_resolved, got $current_resolved)"
 
-if ! pm2_reload "$NEW_SHA" "$NEW_DIR"; then
-  log "pm2 reload failed for $NEW_SHA"
+if ! pm2_apply_release "$NEW_SHA" "$NEW_DIR"; then
+  log "pm2 apply failed for $NEW_SHA"
   if [[ -n "$PREVIOUS_SHA" && "$PREVIOUS_SHA" != "$NEW_SHA" ]]; then
     if rollback_to "$PREVIOUS_SHA"; then
       pm2 save
@@ -209,4 +233,5 @@ fi
 record_success
 prune_releases
 pm2 save
+verify_pm2_dump_no_secrets || die "PM2 dump contains forbidden secrets"
 log "successfully activated $NEW_SHA"
